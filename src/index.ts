@@ -9,11 +9,15 @@
  * - 主动切换：配置套餐窗口的链项按请求次数记账，达到阈值提前降级，窗口翻转回升
  * - 全局默认：活动目标变化时经 agentDefaultModel.saveSelection 持久化（Web/桌面/IM 同步）
  * - 通知：im-channel 在位时推送各渠道 Owner；状态持久化于 ~/.dsh/model-failover/state.json
+ *
+ * 配置来源：settings.yaml 的 model-failover 节（installSettingsSection，UI 修改热生效），
+ * 组合层 config 作为基线（settings 服务缺席时的取值）。
  */
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import { installSettingsSection, settingsNamespace } from '@deepseek-ai/dsh-settings'
 import {
   type ChainEntry,
   type EntryState,
@@ -28,6 +32,7 @@ import {
   isQuotaFailure,
 } from './state.ts'
 import { loadStates, saveStates, stateFilePath } from './persist.ts'
+import { registerFailoverApi, type StatusProvider } from './api.ts'
 
 /* ─────────────── 类型（结构化声明，避免引入重型 dsh 包） ─────────────── */
 
@@ -66,6 +71,23 @@ interface ImChannelLike {
   botsStatus(): ImBotStatusLike[]
 }
 
+/** 配置的运行时形态（schemastery z 推导不便，按字段显式声明）。 */
+export interface FailoverConfig {
+  chain: Array<{
+    provider: string
+    model: string
+    windowHours: number
+    maxRequests: number
+    threshold: number
+    resetEveryHours: number
+    rebanBackoffMinutes: number
+    quotaPattern: string
+    note: string
+  }>
+  notify: boolean
+  maxFailoverRetriesPerTurn: number
+}
+
 /* ─────────────── 配置 ─────────────── */
 
 export const Config = z.object({
@@ -88,26 +110,70 @@ export const Config = z.object({
 export const name = 'model-failover'
 export const inject = ['llm']
 
+const NS = settingsNamespace('model-failover')
+
 /** 测试可覆盖的 DSH home（默认与 bind-store 同款 ~/.dsh）。 */
 function dshHome(): string {
   return process.env.DSH_MODEL_FAILOVER_HOME ?? join(homedir(), '.dsh')
 }
 
-/** 配置的运行时形态（schemastery z 推导不便，按字段显式声明）。 */
-interface FailoverConfig {
-  chain: Array<{
-    provider: string
-    model: string
-    windowHours: number
-    maxRequests: number
-    threshold: number
-    resetEveryHours: number
-    rebanBackoffMinutes: number
-    quotaPattern: string
-    note: string
-  }>
-  notify: boolean
-  maxFailoverRetriesPerTurn: number
+/** 人性单位 → 毫秒；windowHours/maxRequests 任一未配置则不启用主动记账。 */
+export function toChain(raw: FailoverConfig['chain']): ChainEntry[] {
+  return raw.map((item) => {
+    const windowMs = item.windowHours > 0 ? item.windowHours * 3600_000 : undefined
+    const maxRequests = item.maxRequests > 0 ? item.maxRequests : undefined
+    return {
+      provider: item.provider,
+      model: item.model,
+      ...(windowMs !== undefined && maxRequests !== undefined ? { windowMs, maxRequests } : {}),
+      threshold: item.threshold,
+      resetEveryMs: item.resetEveryHours * 3600_000,
+      rebanBackoffMs: item.rebanBackoffMinutes * 60_000,
+      ...(item.quotaPattern !== '' ? { quotaPattern: item.quotaPattern } : {}),
+      ...(item.note !== '' ? { note: item.note } : {}),
+    }
+  })
+}
+
+/** UI 提交的配置规范化与合法性检查（schema 数值校验由 settings 服务兜底）。 */
+export function normalizeConfigInput(payload: unknown): FailoverConfig {
+  if (payload === null || typeof payload !== 'object') throw new Error('配置必须是对象')
+  const raw = payload as Record<string, unknown>
+  const chainRaw = Array.isArray(raw.chain) ? raw.chain : []
+  const num = (value: unknown, fallback: number, min: number, max: number): number => {
+    const n = typeof value === 'number' ? value : Number(value)
+    if (!Number.isFinite(n)) return fallback
+    return Math.min(max, Math.max(min, n))
+  }
+  const chain = chainRaw.map((item, index): FailoverConfig['chain'][number] => {
+    if (item === null || typeof item !== 'object') throw new Error(`chain[${index}] 必须是对象`)
+    const e = item as Record<string, unknown>
+    const provider = String(e.provider ?? '').trim()
+    const model = String(e.model ?? '').trim()
+    if (provider === '' || model === '') throw new Error(`chain[${index}] 的 provider/model 不能为空`)
+    return {
+      provider,
+      model,
+      windowHours: num(e.windowHours, 0, 0, 24 * 30),
+      maxRequests: num(e.maxRequests, 0, 0, 10_000_000),
+      threshold: num(e.threshold, 0.9, 0.05, 1),
+      resetEveryHours: num(e.resetEveryHours, 5, 0.001, 24 * 30),
+      rebanBackoffMinutes: num(e.rebanBackoffMinutes, 30, 0, 24 * 60),
+      quotaPattern: String(e.quotaPattern ?? ''),
+      note: String(e.note ?? ''),
+    }
+  })
+  const seen = new Set<string>()
+  for (const item of chain) {
+    const key = `${item.provider}/${item.model}`
+    if (seen.has(key)) throw new Error(`链中存在重复条目 ${key}`)
+    seen.add(key)
+  }
+  return {
+    chain,
+    notify: raw.notify !== false,
+    maxFailoverRetriesPerTurn: Math.round(num(raw.maxFailoverRetriesPerTurn, 3, 0, 20)),
+  }
 }
 
 export async function apply(ctx: Context, config: FailoverConfig): Promise<void> {
@@ -116,27 +182,43 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     try { ctx.logger.info(line) } catch { /* ignore */ }
   }
 
-  if (config.chain.length === 0) {
-    log('未配置 model-failover.chain，插件空转')
-    return
-  }
-
-  // 人性单位 → 毫秒；windowHours/maxRequests 任一未配置则不启用主动记账
-  const chain: ChainEntry[] = config.chain.map((raw: FailoverConfig['chain'][number]): ChainEntry => {
-    const windowMs = raw.windowHours > 0 ? raw.windowHours * 3600_000 : undefined
-    const maxRequests = raw.maxRequests > 0 ? raw.maxRequests : undefined
-    return {
-      provider: raw.provider,
-      model: raw.model,
-      ...(windowMs !== undefined && maxRequests !== undefined ? { windowMs, maxRequests } : {}),
-      threshold: raw.threshold,
-      resetEveryMs: raw.resetEveryHours * 3600_000,
-      rebanBackoffMs: raw.rebanBackoffMinutes * 60_000,
-      ...(raw.quotaPattern !== '' ? { quotaPattern: raw.quotaPattern } : {}),
-      ...(raw.note !== '' ? { note: raw.note } : {}),
-    }
+  // ── 配置来源：settings 节（热重载），组合层 config 为基线 ──
+  let readConfig: () => FailoverConfig = () => config
+  installSettingsSection(ctx, NS, Config, config, {
+    setSource: (source: () => FailoverConfig) => { readConfig = source },
+    onChange: () => {
+      try {
+        rebuild(readConfig())
+      } catch (error) {
+        log(`配置变更应用失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    },
   })
-  const states = new Map<string, EntryState>(await loadStates(dshHome(), chain))
+
+  // ── 运行时（链条可变，事件监听器始终读当前值） ──
+  const states = new Map<string, EntryState>(await loadStates(dshHome(), toChain(config.chain)))
+  const rt: { chain: ChainEntry[]; notify: boolean; maxRetries: number } = {
+    chain: toChain(config.chain),
+    notify: config.notify,
+    maxRetries: config.maxFailoverRetriesPerTurn,
+  }
+  function rebuild(next: FailoverConfig): void {
+    rt.chain = toChain(next.chain)
+    rt.notify = next.notify
+    rt.maxRetries = next.maxFailoverRetriesPerTurn
+    // 配置中消失的条目：丢弃状态；新增的条目：补初始状态（activeIndex 遇缺项会跳过）
+    for (const key of [...states.keys()]) {
+      if (!rt.chain.some((entry) => entryKey(entry) === key)) states.delete(key)
+    }
+    for (const entry of rt.chain) {
+      const key = entryKey(entry)
+      if (!states.has(key)) states.set(key, { banCount: 0, windowCount: 0 })
+    }
+    lastAppliedKey = null // 让下一次 syncActive 重新对齐默认模型
+    syncActive(Date.now())
+    persist()
+    log(`配置已应用：链 ${rt.chain.map(entryKey).join(' → ')}`)
+  }
 
   // ── 持久化（去抖落盘，退出兜底） ──
   let persistTimer: NodeJS.Timeout | undefined
@@ -160,11 +242,12 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
 
   // ── 工具 ──
   const events = ctx as unknown as WaterfallEvents
-  const agentDefaultModel = (): AgentDefaultModelLike | undefined =>
-    (ctx as unknown as { get(service: string): unknown }).get('agentDefaultModel') as AgentDefaultModelLike | undefined
+  const service = (name: string): unknown =>
+    (ctx as unknown as { get(service: string): unknown }).get(name)
+  const agentDefaultModel = (): AgentDefaultModelLike | undefined => service('agentDefaultModel') as AgentDefaultModelLike | undefined
   const imChannel = (): ImChannelLike | undefined => {
-    if (!config.notify) return undefined
-    return (ctx as unknown as { get(service: string): unknown }).get('im-channel') as ImChannelLike | undefined
+    if (!rt.notify) return undefined
+    return service('im-channel') as ImChannelLike | undefined
   }
 
   const notify = (text: string): void => {
@@ -184,23 +267,30 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
   const persistDefault = (index: number): void => {
     const svc = agentDefaultModel()
     if (svc === undefined) return
-    const entry = chain[index]
+    const entry = rt.chain[index]
     void svc.saveSelection({ provider: entry.provider, model: entry.model }).catch((error) => {
       log(`agentDefaultModel.saveSelection 失败：${error instanceof Error ? error.message : String(error)}`)
     })
   }
 
   // 活动目标变化 → 持久化全局默认 + 通知。cause 提供切换原因文案。
+  // 空链视为「插件未启用」：静默跳过，不报全链耗尽。
   let lastAppliedKey: string | null = null
   const syncActive = (now: number, cause?: string): void => {
-    const idx = activeIndex(chain, states, now)
-    const key = idx === null ? '\u2205' : entryKey(chain[idx])
+    if (rt.chain.length === 0) {
+      lastAppliedKey = '\u2205'
+      return
+    }
+    const idx = activeIndex(rt.chain, states, now)
+    const key = idx === null ? '\u2205' : entryKey(rt.chain[idx])
     if (key === lastAppliedKey) return
     const from = lastAppliedKey
     lastAppliedKey = key
     if (idx === null) {
-      notify(`[模型降级] 全链耗尽：${chain.map((e, i) => describeEntry(e, states.get(entryKey(e)) ?? { banCount: 0, windowCount: 0 }, now) || String(i)).join('；')}。请充值/等待窗口重置，或手动选择链外模型`)
-      persist()
+      if (from !== null) {
+        notify(`[模型降级] 全链耗尽：${rt.chain.map((e) => describeEntry(e, states.get(entryKey(e)) ?? { banCount: 0, windowCount: 0 }, now)).join('；')}。请充值/等待窗口重置，或手动选择链外模型`)
+        persist()
+      }
       return
     }
     persistDefault(idx)
@@ -213,8 +303,8 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
   }
 
   const findByTarget = (provider: string, model: string): { entry: ChainEntry; index: number } | undefined => {
-    for (let i = 0; i < chain.length; i++) {
-      if (chain[i].provider === provider && chain[i].model === model) return { entry: chain[i], index: i }
+    for (let i = 0; i < rt.chain.length; i++) {
+      if (rt.chain[i].provider === provider && rt.chain[i].model === model) return { entry: rt.chain[i], index: i }
     }
     return undefined
   }
@@ -222,8 +312,8 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
 
   // 启动即对齐：若全局默认指向已耗尽的链项（跨重启降级），静默重设为活动目标
   const bootNow = Date.now()
-  const bootActive = activeIndex(chain, states, bootNow)
-  lastAppliedKey = bootActive === null ? '\u2205' : entryKey(chain[bootActive])
+  const bootActive = activeIndex(rt.chain, states, bootNow)
+  lastAppliedKey = bootActive === null ? '\u2205' : entryKey(rt.chain[bootActive])
   const defaults = agentDefaultModel()
   if (defaults !== undefined && bootActive !== null) {
     try {
@@ -231,7 +321,7 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
       const currentEntry = current === undefined ? undefined : findByTarget(current.provider, current.model)
       if (currentEntry !== undefined && isExhausted(currentEntry.entry, stateOf(currentEntry.entry), bootNow)) {
         persistDefault(bootActive)
-        log(`启动对齐：默认模型 ${current.provider}/${current.model} 处于耗尽态，已重设为 ${chain[bootActive].provider}/${chain[bootActive].model}`)
+        log(`启动对齐：默认模型 ${current.provider}/${current.model} 处于耗尽态，已重设为 ${rt.chain[bootActive].provider}/${rt.chain[bootActive].model}`)
       }
     } catch { /* currentSelection 失败不影响启动 */ }
   }
@@ -245,10 +335,10 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     let model = resolved.model
     let substituted = false
     if (target !== undefined && isExhausted(target.entry, stateOf(target.entry), now)) {
-      const idx = activeIndex(chain, states, now)
+      const idx = activeIndex(rt.chain, states, now)
       if (idx !== null && idx !== target.index) {
-        provider = chain[idx].provider
-        model = chain[idx].model
+        provider = rt.chain[idx].provider
+        model = rt.chain[idx].model
         substituted = true
       }
       // idx === null（全链耗尽）或 idx === target.index（时间刚翻转）：放行原配置
@@ -269,10 +359,9 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
 
   // ── agent/request-error：超限熔断 + 降级重试 ──
   const failoverRetries = new WeakMap<object, Map<string, number>>()
-  const retryKey = (payload: AgentRequestErrorPayload): string => `${payload.turn}:${payload.step}`
   events.on('agent/request-error', async (payload, next) => {
     if (payload.signal?.aborted === true) return next()
-    const matches = chain.filter((entry) => entry.provider === payload.provider)
+    const matches = rt.chain.filter((entry) => entry.provider === payload.provider)
     if (matches.length === 0) return next()
     if (!matches.some((entry) => isQuotaFailure(payload.failure, entry))) return next()
 
@@ -283,7 +372,7 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     }
     persist()
 
-    const idx = activeIndex(chain, states, now)
+    const idx = activeIndex(rt.chain, states, now)
     if (idx === null) {
       syncActive(now, '超限且全链耗尽')
       return next()
@@ -295,11 +384,11 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     if (agent !== undefined) {
       let perAgent = failoverRetries.get(agent)
       if (perAgent === undefined) { perAgent = new Map(); failoverRetries.set(agent, perAgent) }
-      const key = retryKey(payload)
+      const key = `${payload.turn}:${payload.step}`
       const count = (perAgent.get(key) ?? 0) + 1
       perAgent.set(key, count)
-      if (count > config.maxFailoverRetriesPerTurn) {
-        log(`本轮降级重试已达上限（${config.maxFailoverRetriesPerTurn}），放行原始错误`)
+      if (count > rt.maxRetries) {
+        log(`本轮降级重试已达上限（${rt.maxRetries}），放行原始错误`)
         return next()
       }
     }
@@ -310,5 +399,64 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
   const timer = setInterval(() => { syncActive(Date.now()) }, 30_000)
   ctx.effect(() => () => clearInterval(timer))
 
-  log(`已加载：链 ${chain.map(entryKey).join(' → ')}；状态文件 ${stateFilePath(dshHome())}`)
+  // ── HTTP API（webServer 在位时；供设置界面读写配置与查看状态） ──
+  const statusProvider: StatusProvider = {
+    config: () => readConfig(),
+    states: () => {
+      const now = Date.now()
+      const entries = rt.chain.map((entry) => {
+        const state = stateOf(entry)
+        // describe 前先 roll 一次，保证展示与判定一致
+        isExhausted(entry, state, now)
+        return {
+          key: entryKey(entry),
+          state,
+          description: describeEntry(entry, state, now),
+        }
+      })
+      const idx = activeIndex(rt.chain, states, now)
+      return {
+        active: idx === null ? null : entryKey(rt.chain[idx]),
+        entries,
+        lastAppliedKey,
+      }
+    },
+    providers: () => {
+      // 只枚举 provider 名（listProviders 纯注册表读取）。不调 listModels：
+      // 对无适配器的 provider（如未配 Key 的内置项）调用会抛错，cordis 会把
+      // 该异常升级为 fatal load failure 直接杀死进程（实测）。
+      const llm = service('llm') as
+        | { listProviders?: () => Array<{ name?: string; id?: string }> }
+        | undefined
+      try {
+        const raw = llm?.listProviders?.() ?? []
+        const providers = raw.map((item) => String(item.name ?? item.id ?? '')).filter((item) => item !== '')
+        return { providers, models: {} }
+      } catch {
+        return { providers: [], models: {} }
+      }
+    },
+    replaceConfig: async (next) => {
+      if (writeSettings !== undefined) {
+        await writeSettings(next)
+        return
+      }
+      throw new Error('settings 服务不可用（组合层为只读基线）')
+    },
+  }
+  // settings 服务级整节写入（installSettingsSection 已把本命名空间注册到该服务）；
+  // 服务缺席时 replaceConfig 报错，UI 显示「设置服务不可用」。
+  let writeSettings: ((section: FailoverConfig) => Promise<void>) | undefined
+  ctx.inject(['settings'], (sctx: unknown) => {
+    const svc = (sctx as { settings: { replace?: (ns: string, section: unknown) => Promise<void>; update?: (ns: string, patch: unknown) => Promise<void> } }).settings
+    if (svc.replace !== undefined) {
+      writeSettings = async (next) => { await svc.replace!(NS, next) }
+    } else if (svc.update !== undefined) {
+      writeSettings = async (next) => { await svc.update!(NS, next) }
+    }
+  })
+
+  registerFailoverApi(ctx, statusProvider, log)
+
+  log(`已加载：链 ${rt.chain.map(entryKey).join(' → ')}；状态文件 ${stateFilePath(dshHome())}`)
 }
