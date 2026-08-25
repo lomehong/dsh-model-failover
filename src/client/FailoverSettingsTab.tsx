@@ -50,6 +50,10 @@ const inputStyle: CSSProperties = {
   padding: '4px 8px', borderRadius: 6, border: `1px solid ${c.border}`,
   background: c.bgBase, color: c.text, fontSize: 13, minWidth: 0, width: '100%',
 }
+/** 数值输入：紧凑固定宽度，避免把卡片行撑爆。 */
+const numInputStyle: CSSProperties = {
+  ...inputStyle, maxWidth: 130,
+}
 const btnStyle: CSSProperties = {
   padding: '4px 10px', borderRadius: 6, border: `1px solid ${c.border}`,
   background: c.bgBase, color: c.textSecondary, fontSize: 12, cursor: 'pointer', whiteSpace: 'nowrap',
@@ -166,7 +170,7 @@ export function FailoverSettingsTab({ t }: FailoverSettingsTabInjected): React.R
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {config.chain.map((item, index) => (
             <div key={index} style={{ border: `1px solid ${c.border}`, borderRadius: 10, padding: '10px 12px', background: c.bgLayer, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                 <span style={{ color: c.accent, fontWeight: 700, minWidth: 18 }}>{index + 1}</span>
                 <input style={inputStyle} list="mf-providers" placeholder={t('provider')} value={item.provider}
                   onChange={(e: ChangeEvent<HTMLInputElement>) => patchItem(index, { provider: e.target.value })} />
@@ -178,24 +182,24 @@ export function FailoverSettingsTab({ t }: FailoverSettingsTabInjected): React.R
                 <button type="button" style={btnStyle} onClick={() => move(index, 1)} disabled={index === config.chain.length - 1}>↓</button>
                 <button type="button" style={{ ...btnStyle, color: c.error }} onClick={() => setConfig(prev => prev === undefined ? prev : { ...prev, chain: prev.chain.filter((_, i) => i !== index) })}>✕</button>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 8 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(118px, 1fr))', gap: 8 }}>
                 {([
-                  ['windowHours', t('windowHours'), 'number'],
-                  ['maxRequests', t('maxRequests'), 'number'],
-                  ['threshold', t('threshold'), 'number', '0.05'],
-                  ['resetEveryHours', t('resetEveryHours'), 'number'],
-                  ['rebanBackoffMinutes', t('rebanBackoffMinutes'), 'number'],
-                ] as const).map(([field, label, kind, step]) => (
+                  ['windowHours', t('windowHours')],
+                  ['maxRequests', t('maxRequests')],
+                  ['threshold', t('threshold')],
+                  ['resetEveryHours', t('resetEveryHours')],
+                  ['rebanBackoffMinutes', t('rebanBackoffMinutes')],
+                ] as const).map(([field, label]) => (
                   <label key={field} style={{ display: 'flex', flexDirection: 'column', gap: 3, color: c.textSecondary, fontSize: 12 }}>
                     {label}
-                    <input type={kind === 'number' ? 'number' : 'text'} step={step === undefined ? undefined : step}
-                      style={inputStyle} value={String(item[field] ?? 0)}
-                      onChange={(e: ChangeEvent<HTMLInputElement>) => patchItem(index, { [field]: kind === 'number' ? Number(e.target.value || 0) : e.target.value } as Partial<ChainItem>)} />
+                    <input type="number" step="any"
+                      style={numInputStyle} value={String(item[field] ?? 0)}
+                      onChange={(e: ChangeEvent<HTMLInputElement>) => patchItem(index, { [field]: Number(e.target.value || 0) } as Partial<ChainItem>)} />
                   </label>
                 ))}
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 3, color: c.textSecondary, fontSize: 12, gridColumn: 'span 2' }}>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 3, color: c.textSecondary, fontSize: 12, gridColumn: '1 / -1' }}>
                   {t('quotaPattern')}
-                  <input style={inputStyle} value={item.quotaPattern} placeholder="e.g. coding[_ ]?plan.*limit"
+                  <input style={{ ...inputStyle, maxWidth: 420 }} value={item.quotaPattern} placeholder="e.g. coding[_ ]?plan.*limit"
                     onChange={(e: ChangeEvent<HTMLInputElement>) => patchItem(index, { quotaPattern: e.target.value })} />
                 </label>
               </div>
