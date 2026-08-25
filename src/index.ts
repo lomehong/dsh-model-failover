@@ -112,9 +112,12 @@ export const inject = ['llm']
 
 const NS = settingsNamespace('model-failover')
 
-/** 测试可覆盖的 DSH home（默认与 bind-store 同款 ~/.dsh）。 */
-function dshHome(): string {
-  return process.env.DSH_MODEL_FAILOVER_HOME ?? join(homedir(), '.dsh')
+/** 测试可覆盖的 DSH home：优先专用环境变量，其次跟随宿主的 DSH_HOME
+ * （便携版/隔离实例经它重定向，避免状态漏写到宿主 ~/.dsh），兜底同 bind-store。 */
+export function dshHome(): string {
+  return process.env.DSH_MODEL_FAILOVER_HOME
+    ?? process.env.DSH_HOME
+    ?? join(homedir(), '.dsh')
 }
 
 /** 人性单位 → 毫秒；windowHours/maxRequests 任一未配置则不启用主动记账。 */
