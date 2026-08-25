@@ -1,0 +1,5 @@
+- insert:
+    - id: model-failover
+      name: '@dsh-extra/dsh-model-failover'
+      # agentDefaultModel 非硬依赖：服务缺席时仅进程内守卫生效（不写全局默认）。
+      config: {}

@@ -1,0 +1,173 @@
+/**
+ * 模型降级状态机（纯函数，可单测）。
+ *
+ * 两种「耗尽」来源：
+ * - 被动熔断：请求失败命中超限签名 → bannedAt/unbanAt，重熔断叠加退避
+ * - 主动耗尽：窗口记账达到阈值 → proactiveUntil 窗口翻转时刻
+ *
+ * 活动目标 = 链上首个未耗尽项；全部耗尽时返回 null（放行原始请求，由调用方通知）。
+ */
+
+/** 链条目配置（见 README；duration 均为毫秒）。 */
+export interface ChainEntry {
+  provider: string
+  model: string
+  /** 套餐窗口长度（毫秒）；配置后启用主动记账。 */
+  windowMs?: number
+  /** 窗口内请求额度；与 windowMs 搭配用于主动提前切换。 */
+  maxRequests?: number
+  /** 主动切换阈值（0~1，默认 0.9）。 */
+  threshold?: number
+  /** 无 Retry-After 时的熔断恢复周期（毫秒，默认 5 小时）。 */
+  resetEveryMs?: number
+  /** 重熔断退避增量（毫秒，默认 30 分钟）。 */
+  rebanBackoffMs?: number
+  /** 额外的超限消息正则（source，对 failure.message 匹配）。 */
+  quotaPattern?: string
+  /** 条目备注（显示用）。 */
+  note?: string
+}
+
+/** 单个链条目的运行时状态。 */
+export interface EntryState {
+  /** 连续熔断次数（用于退避叠加，成功后清零由调用方在恢复时处理）。 */
+  banCount: number
+  /** 最近一次熔断时刻。 */
+  bannedAt?: number
+  /** 熔断解除时刻（bannedAt + retryAfter/resetEvery + 退避）。 */
+  unbanAt?: number
+  /** 当前记账窗口锚点（窗口内首个请求时刻）。 */
+  windowAnchor?: number
+  /** 当前窗口内已用请求数。 */
+  windowCount: number
+  /** 主动耗尽截止时刻（窗口翻转即失效）。 */
+  proactiveUntil?: number
+}
+
+/** 失败快照（dsh agent/request-error 的 failure 子集）。 */
+export interface FailureLike {
+  code?: string
+  message?: string
+  status?: number
+  providerRetryAfterMs?: number
+}
+
+export const DEFAULT_RESET_EVERY_MS = 5 * 60 * 60 * 1000
+export const DEFAULT_REBAN_BACKOFF_MS = 30 * 60 * 1000
+export const DEFAULT_THRESHOLD = 0.9
+
+export function entryKey(entry: ChainEntry): string {
+  return `${entry.provider}/${entry.model}`
+}
+
+export function initialStates(chain: readonly ChainEntry[]): Map<string, EntryState> {
+  const states = new Map<string, EntryState>()
+  for (const entry of chain) states.set(entryKey(entry), { banCount: 0, windowCount: 0 })
+  return states
+}
+
+/** 超限判定：QUOTA 稳定码 / HTTP 402 / 条目自定义正则。 */
+export function isQuotaFailure(failure: FailureLike, entry: ChainEntry): boolean {
+  if (failure.code === 'QUOTA') return true
+  if (failure.status === 402) return true
+  if (entry.quotaPattern !== undefined && entry.quotaPattern !== '') {
+    try {
+      if (new RegExp(entry.quotaPattern, 'i').test(failure.message ?? '')) return true
+    } catch {
+      // 非法正则按不匹配处理
+    }
+  }
+  return false
+}
+
+/** 窗口翻转检查：锚点过期则归零（含主动耗尽解除）。返回是否发生了翻转。 */
+export function rollWindow(entry: ChainEntry, state: EntryState, now: number): boolean {
+  if (entry.windowMs === undefined) return false
+  if (state.windowAnchor === undefined) return false
+  if (now - state.windowAnchor < entry.windowMs) return false
+  delete state.windowAnchor
+  state.windowCount = 0
+  delete state.proactiveUntil
+  return true
+}
+
+/** 该条目当前是否处于耗尽态（熔断中或主动耗尽中）。先做窗口翻转再判定。 */
+export function isExhausted(entry: ChainEntry, state: EntryState, now: number): boolean {
+  rollWindow(entry, state, now)
+  if (state.bannedAt !== undefined && state.unbanAt !== undefined && now < state.unbanAt) return true
+  // 熔断已到期：视为恢复（清计数），由调用方在活动目标变化时通知
+  if (state.bannedAt !== undefined && state.unbanAt !== undefined && now >= state.unbanAt) {
+    delete state.bannedAt
+    delete state.unbanAt
+    state.banCount = 0
+  }
+  if (state.proactiveUntil !== undefined && now < state.proactiveUntil) return true
+  return false
+}
+
+/** 首个未耗尽条目下标；全链耗尽返回 null。 */
+export function activeIndex(
+  chain: readonly ChainEntry[],
+  states: Map<string, EntryState>,
+  now: number,
+): number | null {
+  for (let i = 0; i < chain.length; i++) {
+    const state = states.get(entryKey(chain[i]))
+    if (state === undefined) continue
+    if (!isExhausted(chain[i], state, now)) return i
+  }
+  return null
+}
+
+/** 熔断一个条目（被动超限）。返回本次 unbanAt。 */
+export function ban(
+  entry: ChainEntry,
+  state: EntryState,
+  failure: FailureLike | undefined,
+  now: number,
+): number {
+  state.banCount += 1
+  state.bannedAt = now
+  const base = failure?.providerRetryAfterMs
+    ?? entry.resetEveryMs
+    ?? DEFAULT_RESET_EVERY_MS
+  const backoff = entry.rebanBackoffMs ?? DEFAULT_REBAN_BACKOFF_MS
+  // 连续熔断每次多等一个退避增量；首熔断（banCount=1）不叠加
+  state.unbanAt = now + base + backoff * (state.banCount - 1)
+  return state.unbanAt
+}
+
+/** 记一次请求（仅对配置了窗口的条目有意义）。返回是否触发主动耗尽。 */
+export function countRequest(entry: ChainEntry, state: EntryState, now: number): boolean {
+  if (entry.windowMs === undefined) return false
+  rollWindow(entry, state, now)
+  if (state.windowAnchor === undefined) state.windowAnchor = now
+  state.windowCount += 1
+  if (entry.maxRequests === undefined) return false
+  if (state.proactiveUntil !== undefined) return false
+  const threshold = entry.threshold ?? DEFAULT_THRESHOLD
+  const budget = Math.max(1, Math.floor(entry.maxRequests * threshold))
+  if (state.windowCount >= budget) {
+    // 主动耗尽持续到窗口翻转（锚点 + windowMs）
+    state.proactiveUntil = state.windowAnchor + entry.windowMs!
+    return true
+  }
+  return false
+}
+
+/** 当前展示用摘要（日志/通知）。 */
+export function describeEntry(entry: ChainEntry, state: EntryState, now: number): string {
+  const key = entryKey(entry)
+  if (state.bannedAt !== undefined && state.unbanAt !== undefined && now < state.unbanAt) {
+    const remainMin = Math.ceil((state.unbanAt - now) / 60000)
+    return `${key} 熔断中（约 ${remainMin} 分钟后恢复试探）`
+  }
+  if (state.proactiveUntil !== undefined && now < state.proactiveUntil) {
+    const remainMin = Math.ceil((state.proactiveUntil - now) / 60000)
+    return `${key} 已达阈值（约 ${remainMin} 分钟后窗口翻转恢复）`
+  }
+  if (entry.maxRequests !== undefined) {
+    return `${key} 正常（窗口已用 ${state.windowCount}/${entry.maxRequests}）`
+  }
+  return `${key} 正常`
+}
