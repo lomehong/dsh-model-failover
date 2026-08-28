@@ -201,6 +201,10 @@ export function FailoverSettingsTab({ t }: FailoverSettingsTabInjected): React.R
     return hit ? `mf-models-${provider.replace(/[^a-zA-Z0-9_-]/g, '_')}` : 'mf-models-all'
   }, [providerInfos])
 
+  /** 已配置 provider 的枚举模型（空 = 未枚举到，退回手填）。 */
+  const modelsOf = useCallback((provider: string): string[] =>
+    providerInfos.find(p => p.name === provider)?.models ?? [], [providerInfos])
+
   const patchItem = useCallback((index: number, patch: Partial<ChainItem>): void => {
     setConfig(prev => {
       if (prev === undefined) return prev
@@ -349,11 +353,41 @@ export function FailoverSettingsTab({ t }: FailoverSettingsTabInjected): React.R
               }}>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <span style={{ color: c.accent, fontWeight: 700, minWidth: 18 }}>{index + 1}</span>
-                  <input style={{ ...inputStyle, maxWidth: 190 }} list="mf-providers" placeholder={t('provider')} value={item.provider}
-                    onChange={(e: ChangeEvent<HTMLInputElement>) => patchItem(index, { provider: e.target.value })} />
+                  {providerInfos.length > 0 ? (
+                    // 受限下拉：只能选已配置的 provider——从源头杜绝未注册 ID；
+                    // 存量非法值（如手改 YAML）以 ⚠ 选项原样显示，不静默改写
+                    <select style={{ ...inputStyle, maxWidth: 230 }} value={item.provider}
+                      onChange={(e: ChangeEvent<HTMLSelectElement>) => patchItem(index, { provider: e.target.value, model: '' })}>
+                      <option value="" disabled>{t('provider')}</option>
+                      {providerInfos.map(p => (
+                        <option key={p.name} value={p.name}>
+                          {p.displayName !== undefined && p.displayName !== p.name ? `${p.displayName}（${p.name}）` : p.name}
+                        </option>
+                      ))}
+                      {item.provider !== '' && !providerInfos.some(p => p.name === item.provider) && (
+                        <option value={item.provider}>⚠ {item.provider}</option>
+                      )}
+                    </select>
+                  ) : (
+                    <input style={{ ...inputStyle, maxWidth: 190 }} list="mf-providers" placeholder={t('provider')} value={item.provider}
+                      onChange={(e: ChangeEvent<HTMLInputElement>) => patchItem(index, { provider: e.target.value })} />
+                  )}
                   <span style={{ color: c.textSecondary }}>/</span>
-                  <input style={{ ...inputStyle, maxWidth: 190 }} list={modelListId(item.provider)} placeholder={t('model')} value={item.model}
-                    onChange={(e: ChangeEvent<HTMLInputElement>) => patchItem(index, { model: e.target.value })} />
+                  {modelsOf(item.provider).length > 0 ? (
+                    // 受限下拉：只能选该 provider 枚举到的模型
+                    <select style={{ ...inputStyle, maxWidth: 230 }} value={item.model}
+                      onChange={(e: ChangeEvent<HTMLSelectElement>) => patchItem(index, { model: e.target.value })}>
+                      <option value="" disabled>{t('model')}</option>
+                      {modelsOf(item.provider).map(m => <option key={m} value={m}>{m}</option>)}
+                      {item.model !== '' && !modelsOf(item.provider).includes(item.model) && (
+                        <option value={item.model}>⚠ {item.model}</option>
+                      )}
+                    </select>
+                  ) : (
+                    <input style={{ ...inputStyle, maxWidth: 190 }} list={modelListId(item.provider)}
+                      placeholder={providerInfos.some(p => p.name === item.provider) ? t('noModels') : t('model')} value={item.model}
+                      onChange={(e: ChangeEvent<HTMLInputElement>) => patchItem(index, { model: e.target.value })} />
+                  )}
                   {st !== undefined && <StatusChip st={st} t={t} />}
                   <input style={{ ...inputStyle, maxWidth: 130 }} placeholder={t('note')} value={item.note}
                     onChange={(e: ChangeEvent<HTMLInputElement>) => patchItem(index, { note: e.target.value })} />
