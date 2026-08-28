@@ -18,6 +18,8 @@ export type FailoverKey =
   | 'resetEveryHours'
   | 'rebanBackoffMinutes'
   | 'quotaPattern'
+  | 'unregisteredProvider'
+  | 'saveWarnings'
   | 'hintPlan'
   | 'hintHalf'
   | 'hintPayg'
@@ -69,6 +71,8 @@ export const zh: Record<FailoverKey, string> = {
   resetEveryHours: '恢复周期（小时）',
   rebanBackoffMinutes: '退避增量（分钟）',
   quotaPattern: '超限正则（可选）',
+  unregisteredProvider: 'provider 未注册，请求将无法路由（对照已注册列表修正 ID）',
+  saveWarnings: '警告',
   hintPlan: '窗口 {h} 小时内约 {n} 次（{p}%）后提前切换',
   hintHalf: '窗口与额度需同时大于 0，主动切换才生效（当前仅被动降级）',
   hintPayg: '按量兜底：不做主动记账，超限后被动降级',
@@ -121,6 +125,8 @@ export const en: Record<FailoverKey, string> = {
   resetEveryHours: 'Reset every (h)',
   rebanBackoffMinutes: 'Backoff step (min)',
   quotaPattern: 'Quota regex (optional)',
+  unregisteredProvider: 'Unregistered provider; requests will not route (fix the ID against the registered list)',
+  saveWarnings: 'Warnings',
   hintPlan: 'Switch early after ~{n} requests ({p}%) within the {h}h window',
   hintHalf: 'Set both window and quota > 0 to enable proactive switching (passive-only now)',
   hintPayg: 'Pay-as-you-go: no proactive accounting, passive failover only',

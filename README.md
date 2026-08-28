@@ -66,6 +66,7 @@ llm-pi-ai:
 
 ## 工作机制
 
+- **provider 注册校验（软警告）**：链项的 provider 不在 llm 注册表（已注册 ∪ 配置声明）时，编辑器红色警示、`/status` 标注 `providerRegistered:false`、保存响应附带警告——保存始终成功（支持「先写链后配置」），但用户当场可见「请求将无法路由」；HTTP 处理器统一防逃逸包装，任何异常转 500 不逃逸（逃逸会被 cordis 升级为 fatal）
 - **被动降级**：LLM 失败命中超限签名（dsh 稳定错误码 `QUOTA` / HTTP 402 / 条目自定义 `quotaPattern` 正则）→ 熔断该链项 → **当前轮立即**用链上下一个可用模型重试（`{kind:'retry'}`，守卫替换时丢弃 `reasoningEffort`，模型切换以 `request/header` change 事件落盘）
 - **请求守卫**：任何指向已熔断链项的请求自动替换为活动目标；手动选择健康模型/链外模型不受干扰，配置编辑也不会重置手动选择
 - **熔断粒度为 provider（设计决策）**：套餐配额是账号级的，同 provider 的条目一同熔断符合计费事实——请保持**一个 provider 一种计费方式**（套餐与按量不要混挂在同一 provider 名下）
@@ -94,7 +95,7 @@ npm install -g "@dsh-extra/dsh-model-failover@latest"   # 或 file: 本地安装
 
 ```bash
 npm install
-npm test        # 54 个单测（状态机/持久化/判定/配置转换/模型枚举/编排层集成）
+npm test        # 57 个单测（状态机/持久化/判定/配置转换/模型枚举/编排层集成/真 cordis 冒烟）
 npm run build   # tsc → lib/
 ```
 

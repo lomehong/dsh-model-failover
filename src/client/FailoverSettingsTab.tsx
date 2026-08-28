@@ -35,6 +35,7 @@ interface StatusEntryDto {
   recoverInMs?: number
   windowUsed?: number
   windowMax?: number
+  providerRegistered?: boolean
   description: string
 }
 
@@ -158,6 +159,7 @@ export function FailoverSettingsTab({ t }: FailoverSettingsTabInjected): React.R
   const [status, setStatus] = useState<StatusDto | undefined>(undefined)
   const [providerInfos, setProviderInfos] = useState<ProviderInfoDto[]>([])
   const [message, setMessage] = useState<{ ok: boolean; text: string } | undefined>(undefined)
+  const [saveWarnings, setSaveWarnings] = useState<string[]>([])
   const [saving, setSaving] = useState(false)
   const baselineRef = useRef('')
 
@@ -255,14 +257,16 @@ export function FailoverSettingsTab({ t }: FailoverSettingsTabInjected): React.R
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(config),
       })
-      const data = await resp.json() as { ok: boolean; config?: FailoverConfigDto; error?: string }
+      const data = await resp.json() as { ok: boolean; config?: FailoverConfigDto; error?: string; warnings?: string[] }
       if (data.ok && data.config !== undefined) {
         setConfig(data.config) // 采纳服务端规范化结果（数值收敛等）
         baselineRef.current = JSON.stringify(data.config)
         setMessage({ ok: true, text: t('saved') })
+        setSaveWarnings(data.warnings ?? [])
         pollStatus()
       } else {
         setMessage({ ok: false, text: `${t('saveFailed')}: ${data.error ?? resp.status}` })
+        setSaveWarnings([])
       }
     } catch (error) {
       setMessage({ ok: false, text: `${t('saveFailed')}: ${error instanceof Error ? error.message : String(error)}` })
@@ -277,6 +281,7 @@ export function FailoverSettingsTab({ t }: FailoverSettingsTabInjected): React.R
         setConfig(d.config)
         baselineRef.current = JSON.stringify(d.config)
         setMessage(undefined)
+        setSaveWarnings([])
       }
     }).catch(() => {})
   }, [])
@@ -333,9 +338,13 @@ export function FailoverSettingsTab({ t }: FailoverSettingsTabInjected): React.R
           {config.chain.map((item, index) => {
             const st = item.provider !== '' && item.model !== '' ? statusByKey[`${item.provider}/${item.model}`] : undefined
             const plan = isPlanMode(item)
+            // 未注册判定：后端 status（权威）与前端已拉取的注册表（即时）双通道，任一判负即警示；
+            // 注册表数据不可用（providers 为空）时不误报
+            const frontendUnregistered = item.provider !== '' && providerInfos.length > 0 && !providerInfos.some(p => p.name === item.provider)
+            const misconfigured = st?.providerRegistered === false || frontendUnregistered
             return (
               <div key={index} style={{
-                border: `1px solid ${c.border}`, borderLeft: `3px solid ${st === undefined ? c.border : st.status === 'healthy' ? c.ok : c.warn}`,
+                border: `1px solid ${c.border}`, borderLeft: `3px solid ${misconfigured ? c.error : st === undefined ? c.border : st.status === 'healthy' ? c.ok : c.warn}`,
                 borderRadius: 10, padding: '10px 12px', background: c.bgLayer, display: 'flex', flexDirection: 'column', gap: 8,
               }}>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -352,6 +361,9 @@ export function FailoverSettingsTab({ t }: FailoverSettingsTabInjected): React.R
                   <button type="button" style={btnStyle} onClick={() => move(index, 1)} disabled={index === config.chain.length - 1}>↓</button>
                   <button type="button" style={{ ...btnStyle, color: c.error }} onClick={() => removeItem(index)}>✕</button>
                 </div>
+                {frontendUnregistered && (
+                  <div style={{ color: c.error, fontSize: 12 }}>⚠ {t('unregisteredProvider')}</div>
+                )}
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <button type="button" style={segStyle(plan)} onClick={() => setMode(index, true)}>{t('modePlan')}</button>
                   <button type="button" style={segStyle(!plan)} onClick={() => setMode(index, false)}>{t('modePayg')}</button>
@@ -469,6 +481,9 @@ export function FailoverSettingsTab({ t }: FailoverSettingsTabInjected): React.R
         <button type="button" style={btnStyle} disabled={!dirty || saving} onClick={discard}>{t('discard')}</button>
         {message !== undefined && (
           <span style={{ color: message.ok ? c.ok : c.error }}>{message.text}</span>
+        )}
+        {saveWarnings.length > 0 && (
+          <span style={{ color: c.warn, fontSize: 12 }}>⚠ {t('saveWarnings')}：{saveWarnings.join('；')}</span>
         )}
       </div>
     </div>

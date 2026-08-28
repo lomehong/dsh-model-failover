@@ -82,6 +82,8 @@ export interface StatusProvider {
       /** 配置了窗口记账的条目：当前窗口用量。 */
       windowUsed?: number
       windowMax?: number
+      /** provider 是否存在于 llm 注册表（已注册 ∪ 配置声明）。注册表不可读/为空时缺省（未知，不告警）。 */
+      providerRegistered?: boolean
       /** 后端摘要（IM 通知语言），UI 仅作 tooltip。 */
       description: string
     }>
@@ -89,6 +91,8 @@ export interface StatusProvider {
   }
   providers: () => Promise<{ providers: ProviderInfo[] }>
   replaceConfig: (next: FailoverConfig) => Promise<void>
+  /** 保存前检查：返回人读警告列表（如未注册 provider）；空数组 = 无警告。 */
+  checkConfig: (next: FailoverConfig) => string[]
 }
 
 interface ReqLike {
@@ -156,7 +160,21 @@ export function registerFailoverApi(ctx: Context, provider: StatusProvider, log:
     const web = (scoped as unknown as ScopedCtx)
     const disposers: Array<() => void> = []
 
-    disposers.push(web.webServer.register({ kind: 'exact', path: '/model-failover/api/config', handler: async (req, res) => {
+    // 统一防逃逸包装：处理器任何异常/拒绝都拦在 handler 内转 500——
+    // 逃逸到 webserver 的异常会被 cordis 升级为 fatal 杀死整个进程（实测）
+    const safe = (handler: (req: ReqLike, res: ResLike) => void | Promise<void>): ((req: ReqLike, res: ResLike) => Promise<void>) => {
+      return async (req, res) => {
+        try {
+          await handler(req, res)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          log(`HTTP 处理器异常：${message}`)
+          try { sendJson(res, 500, { ok: false, error: message }) } catch { /* 响应头已发出 */ }
+        }
+      }
+    }
+
+    disposers.push(web.webServer.register({ kind: 'exact', path: '/model-failover/api/config', handler: safe(async (req, res) => {
       if (req.method === 'GET') {
         sendJson(res, 200, { ok: true, config: provider.config() })
         return
@@ -173,30 +191,23 @@ export function registerFailoverApi(ctx: Context, provider: StatusProvider, log:
         const body = await readBody(req)
         const parsed = normalizeConfigInput(JSON.parse(body))
         await provider.replaceConfig(parsed)
-        sendJson(res, 200, { ok: true, config: parsed })
+        // 保存成功但配置存疑（如未注册 provider）时附带警告；保存本身始终成功
+        const warnings = provider.checkConfig(parsed)
+        sendJson(res, 200, { ok: true, config: parsed, ...(warnings.length > 0 ? { warnings } : {}) })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         log(`配置保存失败：${message}`)
         sendJson(res, 400, { ok: false, error: message })
       }
-    } }))
+    }) }))
 
-    disposers.push(web.webServer.register({ kind: 'exact', path: '/model-failover/api/status', handler: (_req, res) => {
-      try {
-        sendJson(res, 200, { ok: true, status: provider.states() })
-      } catch (error) {
-        // 任何异常都不得逃逸到 webserver（会被 cordis 视为 fatal 杀进程）
-        sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
-      }
-    } }))
+    disposers.push(web.webServer.register({ kind: 'exact', path: '/model-failover/api/status', handler: safe((_req, res) => {
+      sendJson(res, 200, { ok: true, status: provider.states() })
+    }) }))
 
-    disposers.push(web.webServer.register({ kind: 'exact', path: '/model-failover/api/providers', handler: async (_req, res) => {
-      try {
-        sendJson(res, 200, { ok: true, ...(await provider.providers()) })
-      } catch (error) {
-        sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
-      }
-    } }))
+    disposers.push(web.webServer.register({ kind: 'exact', path: '/model-failover/api/providers', handler: safe(async (_req, res) => {
+      sendJson(res, 200, { ok: true, ...(await provider.providers()) })
+    }) }))
 
     web.effect(() => () => {
       for (const dispose of disposers) dispose()

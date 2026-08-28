@@ -88,7 +88,7 @@ function makeHarness(services: Record<string, unknown> = {}) {
     inject: (names: string[], fn: (scoped: any) => void) => {
       fn(names.includes('webServer')
         ? { webServer, effect: (factory: () => () => void) => { disposers.push(factory()) } }
-        : { settings: {} })
+        : { settings: { replace: async () => {} } })
     },
     effect: (factory: () => () => void) => { disposers.push(factory()) },
   }
@@ -301,5 +301,53 @@ describe('编排层（apply 全流程，mock 宿主）', () => {
       notify: true,
       maxFailoverRetriesPerTurn: 3,
     } as any)).resolves.toBeUndefined()
+  })
+
+  it('providerRegistered：注册表命中 true / 未注册 false / 注册表未知缺省', async () => {
+    // 场景取自真机实测：用户把显示名 DeepSeek 手敲进链，注册表里只有 deepseek-official
+    const llm = {
+      listProviders: () => [{ id: 'zai-coding-cn', name: '智谱 Coding' }],
+      listConfigurableProviders: () => [{ provider: 'deepseek-official', displayName: 'DeepSeek' }],
+    }
+    const h = await boot({
+      chain: [rawEntry('zai-coding-cn', 'glm-5.3-flash'), rawEntry('DeepSeek', 'deepseek-v4-flash'), rawEntry('minimax', 'mm')],
+      notify: true,
+      maxFailoverRetriesPerTurn: 3,
+    }, { llm })
+    const status = await h.status()
+    const byKey = Object.fromEntries(status.entries.map((e: any) => [e.key, e]))
+    expect(byKey['zai-coding-cn/glm-5.3-flash'].providerRegistered).toBe(true)
+    expect(byKey['DeepSeek/deepseek-v4-flash'].providerRegistered).toBe(false)
+    expect(byKey['minimax/mm'].providerRegistered).toBe(false)
+
+    // 无 llm 服务 → 注册表未知 → 不标注（避免误报）
+    const h2 = await boot({ chain: [rawEntry('glm', 'm')], notify: true, maxFailoverRetriesPerTurn: 3 })
+    expect((await h2.status()).entries[0].providerRegistered).toBeUndefined()
+  })
+
+  it('保存响应附带未注册 provider 警告；合法配置无警告字段', async () => {
+    const llm = {
+      listProviders: () => [{ id: 'deepseek-official', name: 'DeepSeek' }],
+      listConfigurableProviders: () => [],
+    }
+    const h = await boot({
+      chain: [rawEntry('DeepSeek', 'deepseek-v4-flash')],
+      notify: true,
+      maxFailoverRetriesPerTurn: 3,
+    }, { llm })
+
+    const bad = await h.call('/model-failover/api/config', {
+      method: 'PUT',
+      body: { chain: [rawEntry('DeepSeek', 'deepseek-v4-flash')], notify: true, maxFailoverRetriesPerTurn: 3 },
+    })
+    expect(bad.ok).toBe(true) // 软警告：保存始终成功
+    expect(bad.warnings).toEqual(['DeepSeek/deepseek-v4-flash：provider 未注册，请求将无法路由（注册表中不存在此 ID）'])
+
+    const good = await h.call('/model-failover/api/config', {
+      method: 'PUT',
+      body: { chain: [rawEntry('deepseek-official', 'deepseek-v4-flash')], notify: true, maxFailoverRetriesPerTurn: 3 },
+    })
+    expect(good.ok).toBe(true)
+    expect(good.warnings).toBeUndefined()
   })
 })

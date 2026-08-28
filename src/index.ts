@@ -307,6 +307,31 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
   const service = (name: string): unknown =>
     (ctx as unknown as { get(service: string): unknown }).get(name)
   const agentDefaultModel = (): AgentDefaultModelLike | undefined => service('agentDefaultModel') as AgentDefaultModelLike | undefined
+  /** llm 注册表快照（已注册 ∪ 配置声明，含休眠）：provider → displayName?。
+   *  供 /providers 枚举与 providerRegistered 判定共用；不可读时返回空 Map（视为未知，不告警）。 */
+  const registrySnapshot = (): Map<string, { displayName?: string }> => {
+    const merged = new Map<string, { displayName?: string }>()
+    const llm = service('llm') as LlmRegistryLike | undefined
+    for (const item of llm?.listProviders?.() ?? []) {
+      const key = String(item?.id ?? '').trim()
+      if (key === '') continue
+      const display = typeof item?.name === 'string' && item.name !== '' && item.name !== key ? item.name : undefined
+      const info: { displayName?: string } = {}
+      if (display !== undefined) info.displayName = display
+      merged.set(key, info)
+    }
+    for (const item of llm?.listConfigurableProviders?.() ?? []) {
+      const key = String(item?.provider ?? '').trim()
+      if (key === '') continue
+      const display = typeof item?.displayName === 'string' && item.displayName !== '' ? item.displayName : undefined
+      const existing = merged.get(key)
+      const info: { displayName?: string } = {}
+      if (display !== undefined) info.displayName = display
+      else if (existing?.displayName !== undefined) info.displayName = existing.displayName
+      merged.set(key, info)
+    }
+    return merged
+  }
   const imChannel = (): ImChannelLike | undefined => {
     if (!rt.notify) return undefined
     return service('im-channel') as ImChannelLike | undefined
@@ -509,11 +534,14 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     config: () => readConfig(),
     states: () => {
       const now = Date.now()
+      const registry = registrySnapshot()
+      const registryKnown = registry.size > 0
       const entries = rt.chain.map((entry) => {
         const state = stateOf(entry)
         // 展示前先 roll 一次，保证展示与判定一致
         isExhausted(entry, state, now)
         const { status, recoverInMs } = entryStatus(entry, state, now)
+        const registered = registryKnown ? registry.has(entry.provider) : undefined
         return {
           key: entryKey(entry),
           status,
@@ -521,6 +549,7 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
           ...(entry.maxRequests !== undefined
             ? { windowUsed: state.windowCount, windowMax: entry.maxRequests }
             : {}),
+          ...(registered !== undefined ? { providerRegistered: registered } : {}),
           description: describeEntry(entry, state, now),
         }
       })
@@ -533,40 +562,29 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
       }
     },
     providers: async () => {
-      // 合并两个注册表：「已注册」（listProviders，同步，id=路由键/name=展示名）与
-      // 「配置声明」（listConfigurableProviders，含休眠 provider，带 displayName），
-      // 再逐 provider 异步取模型目录。listModels 对未注册 provider 会抛 LlmError，
-      // listModelsSafe 逐个捕获——异常与拒绝只要不逃逸出 HTTP 处理器就不会被
-      // cordis 升级为 fatal（实测）。
+      // 合并两个注册表（registrySnapshot：已注册 id=路由键 / 配置声明含休眠带 displayName），
+      // 再逐 provider 异步取模型目录。listModels 对未注册 provider 会抛 LlmError
+      //（rejected Promise 形态，同步 try/catch 兜不住），listModelsSafe 逐个 await+捕获——
+      // 异常与拒绝都绝不能逃逸出 HTTP 处理器（cordis 升级 fatal / 进程级 unhandled rejection 同样致命）
       const llm = service('llm') as LlmRegistryLike | undefined
       const out: ProviderInfo[] = []
       try {
-        const merged = new Map<string, { name: string; displayName?: string }>()
-        for (const item of llm?.listProviders?.() ?? []) {
-          const key = String(item?.id ?? '').trim()
-          if (key === '') continue
-          const display = typeof item?.name === 'string' && item.name !== '' && item.name !== key ? item.name : undefined
-          const info: { name: string; displayName?: string } = { name: key }
-          if (display !== undefined) info.displayName = display
-          merged.set(key, info)
-        }
-        for (const item of llm?.listConfigurableProviders?.() ?? []) {
-          const key = String(item?.provider ?? '').trim()
-          if (key === '') continue
-          const display = typeof item?.displayName === 'string' && item.displayName !== '' ? item.displayName : undefined
-          const existing = merged.get(key)
-          const info: { name: string; displayName?: string } = { name: key }
-          if (display !== undefined) info.displayName = display
-          else if (existing?.displayName !== undefined) info.displayName = existing.displayName
-          merged.set(key, info)
-        }
-        for (const info of merged.values()) {
-          out.push({ ...info, models: await listModelsSafe(llm, info.name) })
+        for (const [name, info] of registrySnapshot()) {
+          out.push({ name, ...info, models: await listModelsSafe(llm, name) })
         }
       } catch {
         // 注册表不可读：返回空列表，设置页退回手动填写
       }
       return { providers: out }
+    },
+    checkConfig: (next) => {
+      // 软警告：provider 不在注册表（已注册 ∪ 配置声明）时保存仍成功，
+      // 但请求将无法路由（NO_ADAPTER 不是超限签名，不会触发熔断/降级）——必须让用户当场看到
+      const registry = registrySnapshot()
+      if (registry.size === 0) return []
+      return next.chain
+        .filter((entry) => !registry.has(entry.provider))
+        .map((entry) => `${entry.provider}/${entry.model}：provider 未注册，请求将无法路由（注册表中不存在此 ID）`)
     },
     replaceConfig: async (next) => {
       if (writeSettings !== undefined) {
