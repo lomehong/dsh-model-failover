@@ -37,6 +37,18 @@ for (const [command, args] of [
   }
 }
 
+// 部署门禁：插件加载期异常会被 cordis 升级为 fatal 杀死整个宿主（实测），
+// 刷进 profile 前先跑编排测试（含真 cordis 冒烟），失败即中止
+if (existsSync(join(repo, 'node_modules', 'vitest'))) {
+  console.log('[model-failover] 部署门禁：编排测试（含真 cordis 冒烟）…')
+  const test = spawnSync('npx', ['vitest', 'run', 'tests/orchestration.test.ts'],
+    { cwd: repo, stdio: 'inherit', shell: process.platform === 'win32' })
+  if (test.status !== 0) {
+    console.error('[model-failover] 测试未通过，已中止刷入 profile')
+    process.exit(1)
+  }
+}
+
 const srcLib = join(repo, 'lib')
 if (!existsSync(srcLib)) {
   console.error('[model-failover] 构建产物 lib/ 不存在')

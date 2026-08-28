@@ -213,11 +213,18 @@ export function normalizeConfigInput(payload: unknown): FailoverConfig {
 }
 
 export async function apply(ctx: Context, config: FailoverConfig): Promise<void> {
-  // 优先宿主 logger（直写 stdout 会与其重复）；logger 缺席时退回直写
+  // 优先宿主 logger（直写 stdout 会与其重复）；logger 缺席时退回直写。
+  // 注意必须以成员调用 logger.info(line) 保持 this 绑定——cordis LoggerService
+  // 的方法依赖 this，摘出函数引用 detached 调用会抛 TypeError 并被 cordis 升级为 fatal
   const log: (line: string) => void = (() => {
     try {
-      const info = (ctx as { logger?: { info?: (line: string) => void } }).logger?.info
-      if (typeof info === 'function') return (line: string) => { info(line) }
+      const logger = (ctx as { logger?: { info?: (line: string) => void } }).logger
+      if (logger !== undefined && typeof logger.info === 'function') {
+        const info = logger.info.bind(logger)
+        return (line: string) => {
+          try { info(line) } catch { /* ignore */ }
+        }
+      }
     } catch { /* ignore */ }
     return (line: string) => { process.stdout.write(`[model-failover] ${line}\n`) }
   })()

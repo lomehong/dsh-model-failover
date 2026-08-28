@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 
 vi.mock('@deepseek-ai/dsh-settings', () => ({
   installSettingsSection: vi.fn(),
@@ -74,7 +74,15 @@ function makeHarness(services: Record<string, unknown> = {}) {
     return JSON.parse(raw)
   }
   const ctx = {
-    logger: { info: (line: string) => { logs.push(line) } },
+    // 模拟 cordis LoggerService：方法依赖 this——detached 调用（const info = logger.info; info(...)）
+    // 必须在测试期就抛错，与真实宿主行为一致
+    logger: {
+      prefix: '[mf]',
+      info(this: { prefix?: string }, line: string) {
+        if (this === undefined || this.prefix === undefined) throw new TypeError('this is not a function')
+        logs.push(`${this.prefix}${line}`)
+      },
+    },
     get: (name: string) => services[name],
     on: (event: string, listener: Listener) => { (listeners[event] ??= []).push(listener) },
     inject: (names: string[], fn: (scoped: any) => void) => {
@@ -281,5 +289,17 @@ describe('编排层（apply 全流程，mock 宿主）', () => {
     const h2 = await boot(twoEntryConfig(), { agentDefaultModel: dm2.svc })
     expect(h2.logs.some((l) => l.includes('启动对齐'))).toBe(false)
     void dm2
+  })
+
+  it('真 cordis 冒烟：真实 LoggerService（this 依赖方法）上 apply 不抛错', async () => {
+    // 回归测试：log() 曾把 ctx.logger.info 摘出 detached 调用，真实 cordis 的
+    // LoggerService 方法依赖 this → 'this is not a function' → cordis 升级为 fatal，
+    // 宿主整体无法启动（mock 普通对象暴露不了，本用例用真实 Context 拦截）。
+    const ctx = new Context()
+    await expect(apply(ctx, {
+      chain: [rawEntry('glm', 'glm-5.3'), rawEntry('minimax', 'mm')],
+      notify: true,
+      maxFailoverRetriesPerTurn: 3,
+    } as any)).resolves.toBeUndefined()
   })
 })
