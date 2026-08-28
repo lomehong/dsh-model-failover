@@ -2,7 +2,8 @@
  * 模型降级状态机（纯函数，可单测）。
  *
  * 两种「耗尽」来源：
- * - 被动熔断：请求失败命中超限签名 → bannedAt/unbanAt，重熔断叠加退避
+ * - 被动熔断：请求失败命中超限签名 → bannedAt/unbanAt，退避按耗尽回合叠加
+ *   （见 ban() 的回合判定：未到期重复熔断，或恢复试探宽限期内再超限为同一回合）
  * - 主动耗尽：窗口记账达到阈值 → proactiveUntil 窗口翻转时刻
  *
  * 活动目标 = 链上首个未耗尽项；全部耗尽时返回 null（放行原始请求，由调用方通知）。
@@ -30,12 +31,14 @@ export interface ChainEntry {
 
 /** 单个链条目的运行时状态。 */
 export interface EntryState {
-  /** 连续熔断次数（用于退避叠加，成功后清零由调用方在恢复时处理）。 */
+  /** 连续熔断次数（同一耗尽回合内叠加，回合判定见 ban()）。 */
   banCount: number
   /** 最近一次熔断时刻。 */
   bannedAt?: number
   /** 熔断解除时刻（bannedAt + retryAfter/resetEvery + 退避）。 */
   unbanAt?: number
+  /** 上次熔断到期被观察（恢复试探放行）的时刻；ban() 用它判定重熔断是否属于同一耗尽回合。 */
+  lastUnbanAt?: number
   /** 当前记账窗口锚点（窗口内首个请求时刻）。 */
   windowAnchor?: number
   /** 当前窗口内已用请求数。 */
@@ -56,6 +59,15 @@ export const DEFAULT_RESET_EVERY_MS = 5 * 60 * 60 * 1000
 export const DEFAULT_REBAN_BACKOFF_MS = 30 * 60 * 1000
 export const DEFAULT_THRESHOLD = 0.9
 
+/** 恢复试探宽限：熔断到期后这么快又超限，视为同一耗尽回合（试探失败），退避继续叠加。
+ *  到期观察与试探是同一个请求，试探失败总在宽限期内返回；正常服务一段时间后再超限
+ *  则必然超出宽限，视为新回合。 */
+export const PROBE_GRACE_MS = 60_000
+
+/** quotaPattern 长度上限：正则匹配的是第三方端点的错误文案（半外部输入），
+ *  限制长度以规避灾难性回溯把事件循环挂死。 */
+export const QUOTA_PATTERN_MAX_LENGTH = 200
+
 export function entryKey(entry: ChainEntry): string {
   return `${entry.provider}/${entry.model}`
 }
@@ -70,9 +82,10 @@ export function initialStates(chain: readonly ChainEntry[]): Map<string, EntrySt
 export function isQuotaFailure(failure: FailureLike, entry: ChainEntry): boolean {
   if (failure.code === 'QUOTA') return true
   if (failure.status === 402) return true
-  if (entry.quotaPattern !== undefined && entry.quotaPattern !== '') {
+  const pattern = entry.quotaPattern
+  if (pattern !== undefined && pattern !== '' && pattern.length <= QUOTA_PATTERN_MAX_LENGTH) {
     try {
-      if (new RegExp(entry.quotaPattern, 'i').test(failure.message ?? '')) return true
+      if (new RegExp(pattern, 'i').test(failure.message ?? '')) return true
     } catch {
       // 非法正则按不匹配处理
     }
@@ -95,11 +108,12 @@ export function rollWindow(entry: ChainEntry, state: EntryState, now: number): b
 export function isExhausted(entry: ChainEntry, state: EntryState, now: number): boolean {
   rollWindow(entry, state, now)
   if (state.bannedAt !== undefined && state.unbanAt !== undefined && now < state.unbanAt) return true
-  // 熔断已到期：视为恢复（清计数），由调用方在活动目标变化时通知
+  // 熔断已到期：视为恢复试探放行。记录观察时刻供 ban() 判定耗尽回合；
+  // banCount 不在此清零——到期 ≠ 恢复，只有正常服务超过宽限期后的新超限才算新回合
   if (state.bannedAt !== undefined && state.unbanAt !== undefined && now >= state.unbanAt) {
     delete state.bannedAt
     delete state.unbanAt
-    state.banCount = 0
+    state.lastUnbanAt = now
   }
   if (state.proactiveUntil !== undefined && now < state.proactiveUntil) return true
   return false
@@ -119,13 +133,24 @@ export function activeIndex(
   return null
 }
 
-/** 熔断一个条目（被动超限）。返回本次 unbanAt。 */
+/** 熔断一个条目（被动超限）。返回本次 unbanAt。
+ *
+ *  退避按「耗尽回合」叠加（banCount 决定叠加量）：
+ *  - 熔断未到期又失败（全链耗尽放行路径）：同一回合，继续叠加
+ *  - 到期后 PROBE_GRACE_MS 内又超限（试探失败，到期观察与试探是同一请求）：同一回合
+ *  - 正常服务/闲置超过宽限期后再超限：全新回合，从基础周期起算
+ */
 export function ban(
   entry: ChainEntry,
   state: EntryState,
   failure: FailureLike | undefined,
   now: number,
 ): number {
+  const stillBanned = state.bannedAt !== undefined && state.unbanAt !== undefined && now < state.unbanAt
+  const failedProbe = !stillBanned
+    && state.lastUnbanAt !== undefined
+    && now - state.lastUnbanAt <= PROBE_GRACE_MS
+  if (!stillBanned && !failedProbe) state.banCount = 0
   state.banCount += 1
   state.bannedAt = now
   const base = failure?.providerRetryAfterMs
@@ -155,15 +180,34 @@ export function countRequest(entry: ChainEntry, state: EntryState, now: number):
   return false
 }
 
-/** 当前展示用摘要（日志/通知）。 */
-export function describeEntry(entry: ChainEntry, state: EntryState, now: number): string {
-  const key = entryKey(entry)
+/** 条目瞬时状态（状态 API / UI 徽标用；结构化，避免前端嗅探展示文案）。 */
+export type EntryStatus = 'healthy' | 'banned' | 'proactive'
+
+/** 当前瞬时状态与剩余时长。须在 rollWindow/isExhausted 之后调用（本函数不做翻转）。 */
+export function entryStatus(
+  entry: ChainEntry,
+  state: EntryState,
+  now: number,
+): { status: EntryStatus; recoverInMs?: number } {
   if (state.bannedAt !== undefined && state.unbanAt !== undefined && now < state.unbanAt) {
-    const remainMin = Math.ceil((state.unbanAt - now) / 60000)
-    return `${key} 熔断中（约 ${remainMin} 分钟后恢复试探）`
+    return { status: 'banned', recoverInMs: state.unbanAt - now }
   }
   if (state.proactiveUntil !== undefined && now < state.proactiveUntil) {
-    const remainMin = Math.ceil((state.proactiveUntil - now) / 60000)
+    return { status: 'proactive', recoverInMs: state.proactiveUntil - now }
+  }
+  return { status: 'healthy' }
+}
+
+/** 当前展示用摘要（日志/IM 通知）。 */
+export function describeEntry(entry: ChainEntry, state: EntryState, now: number): string {
+  const key = entryKey(entry)
+  const { status, recoverInMs } = entryStatus(entry, state, now)
+  if (status === 'banned' && recoverInMs !== undefined) {
+    const remainMin = Math.ceil(recoverInMs / 60000)
+    return `${key} 熔断中（约 ${remainMin} 分钟后恢复试探）`
+  }
+  if (status === 'proactive' && recoverInMs !== undefined) {
+    const remainMin = Math.ceil(recoverInMs / 60000)
     return `${key} 已达阈值（约 ${remainMin} 分钟后窗口翻转恢复）`
   }
   if (entry.maxRequests !== undefined) {

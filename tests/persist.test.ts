@@ -24,7 +24,7 @@ describe('状态持久化', () => {
   it('保存后可完整读回', async () => {
     const home = await tempHome()
     const states = new Map([
-      ['glm/glm-5.3', { banCount: 2, windowCount: 7, bannedAt: 111, unbanAt: 222, windowAnchor: 333, proactiveUntil: 444 }],
+      ['glm/glm-5.3', { banCount: 2, windowCount: 7, bannedAt: 111, unbanAt: 222, lastUnbanAt: 333, windowAnchor: 444, proactiveUntil: 555 }],
       ['deepseek-official/flash', { banCount: 0, windowCount: 1 }],
     ])
     await saveStates(home, states)

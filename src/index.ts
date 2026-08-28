@@ -5,7 +5,8 @@
  * - 被动降级：agent/request-error 命中超限签名（QUOTA/402/自定义正则）→ 熔断该链项
  *   → 返回 {kind:'retry'} 让当前轮立即用链上下一个可用模型重试
  * - agent/request 守卫：请求目标为已耗尽链项时替换为活动目标（手动选健康模型不受影响）
- * - 窗口恢复：Retry-After/resetEvery 到期自动回升；重熔断叠加退避；按真实服务端反馈自纠
+ * - 窗口恢复：Retry-After/resetEvery 到期自动回升；试探失败（宽限期内）按同一耗尽回合
+ *   叠加退避，正常服务较久后的新超限重新起算——不依赖本地计时起点，靠服务端反馈自纠
  * - 主动切换：配置套餐窗口的链项按请求次数记账，达到阈值提前降级，窗口翻转回升
  * - 全局默认：活动目标变化时经 agentDefaultModel.saveSelection 持久化（Web/桌面/IM 同步）
  * - 通知：im-channel 在位时推送各渠道 Owner；状态持久化于 ~/.dsh/model-failover/state.json
@@ -27,12 +28,13 @@ import {
   countRequest,
   describeEntry,
   entryKey,
-  initialStates,
+  entryStatus,
   isExhausted,
   isQuotaFailure,
+  QUOTA_PATTERN_MAX_LENGTH,
 } from './state.ts'
 import { loadStates, saveStates, stateFilePath } from './persist.ts'
-import { registerFailoverApi, type StatusProvider } from './api.ts'
+import { listModelsSafe, registerFailoverApi, type LlmRegistryLike, type StatusProvider, type ProviderInfo } from './api.ts'
 
 /* ─────────────── 类型（结构化声明，避免引入重型 dsh 包） ─────────────── */
 
@@ -138,6 +140,17 @@ export function toChain(raw: FailoverConfig['chain']): ChainEntry[] {
   })
 }
 
+/** YAML 手改路径可能绕过 UI 保存时的重复校验；重复条目共享状态键会导致记账/退避错乱，保留首个。 */
+export function dedupeChain(chain: ChainEntry[]): ChainEntry[] {
+  const seen = new Set<string>()
+  return chain.filter((entry) => {
+    const key = entryKey(entry)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
 /** UI 提交的配置规范化与合法性检查（schema 数值校验由 settings 服务兜底）。 */
 export function normalizeConfigInput(payload: unknown): FailoverConfig {
   if (payload === null || typeof payload !== 'object') throw new Error('配置必须是对象')
@@ -154,6 +167,17 @@ export function normalizeConfigInput(payload: unknown): FailoverConfig {
     const provider = String(e.provider ?? '').trim()
     const model = String(e.model ?? '').trim()
     if (provider === '' || model === '') throw new Error(`chain[${index}] 的 provider/model 不能为空`)
+    const quotaPattern = String(e.quotaPattern ?? '').trim()
+    if (quotaPattern.length > QUOTA_PATTERN_MAX_LENGTH) {
+      throw new Error(`chain[${index}] 的超限正则过长（≤ ${QUOTA_PATTERN_MAX_LENGTH} 字符）`)
+    }
+    if (quotaPattern !== '') {
+      try {
+        new RegExp(quotaPattern, 'i')
+      } catch {
+        throw new Error(`chain[${index}] 的超限正则非法：${quotaPattern}`)
+      }
+    }
     return {
       provider,
       model,
@@ -162,7 +186,7 @@ export function normalizeConfigInput(payload: unknown): FailoverConfig {
       threshold: num(e.threshold, 0.9, 0.05, 1),
       resetEveryHours: num(e.resetEveryHours, 5, 0.001, 24 * 30),
       rebanBackoffMinutes: num(e.rebanBackoffMinutes, 30, 0, 24 * 60),
-      quotaPattern: String(e.quotaPattern ?? ''),
+      quotaPattern,
       note: String(e.note ?? ''),
     }
   })
@@ -180,10 +204,14 @@ export function normalizeConfigInput(payload: unknown): FailoverConfig {
 }
 
 export async function apply(ctx: Context, config: FailoverConfig): Promise<void> {
-  const log = (line: string): void => {
-    process.stdout.write(`[model-failover] ${line}\n`)
-    try { ctx.logger.info(line) } catch { /* ignore */ }
-  }
+  // 优先宿主 logger（直写 stdout 会与其重复）；logger 缺席时退回直写
+  const log: (line: string) => void = (() => {
+    try {
+      const info = (ctx as { logger?: { info?: (line: string) => void } }).logger?.info
+      if (typeof info === 'function') return (line: string) => { info(line) }
+    } catch { /* ignore */ }
+    return (line: string) => { process.stdout.write(`[model-failover] ${line}\n`) }
+  })()
 
   // ── 配置来源：settings 节（热重载），组合层 config 为基线 ──
   let readConfig: () => FailoverConfig = () => config
@@ -199,14 +227,19 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
   })
 
   // ── 运行时（链条可变，事件监听器始终读当前值） ──
-  const states = new Map<string, EntryState>(await loadStates(dshHome(), toChain(config.chain)))
+  const states = new Map<string, EntryState>(await loadStates(dshHome(), dedupeChain(toChain(config.chain))))
   const rt: { chain: ChainEntry[]; notify: boolean; maxRetries: number } = {
-    chain: toChain(config.chain),
+    chain: dedupeChain(toChain(config.chain)),
     notify: config.notify,
     maxRetries: config.maxFailoverRetriesPerTurn,
   }
   function rebuild(next: FailoverConfig): void {
-    rt.chain = toChain(next.chain)
+    const converted = toChain(next.chain)
+    const nextChain = dedupeChain(converted)
+    if (nextChain.length !== converted.length) {
+      log('配置链存在重复的 provider/model 条目，已去重保留首个（重复条目会共享熔断状态并重复记账）')
+    }
+    rt.chain = nextChain
     rt.notify = next.notify
     rt.maxRetries = next.maxFailoverRetriesPerTurn
     // 配置中消失的条目：丢弃状态；新增的条目：补初始状态（activeIndex 遇缺项会跳过）
@@ -217,8 +250,15 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
       const key = entryKey(entry)
       if (!states.has(key)) states.set(key, { banCount: 0, windowCount: 0 })
     }
-    lastAppliedKey = null // 让下一次 syncActive 重新对齐默认模型
-    syncActive(Date.now())
+    // 活动目标未因配置变化而改变时保留 lastAppliedKey：syncActive 会提前返回，
+    // 不重写全局默认——避免一次普通的配置编辑覆盖用户手动选择的链外模型
+    const now = Date.now()
+    const idx = activeIndex(rt.chain, states, now)
+    const key = idx === null ? EMPTY_KEY : entryKey(rt.chain[idx])
+    if (key !== lastAppliedKey) {
+      lastAppliedKey = null // 活动目标确实变了：走 syncActive 对齐（from=null，静默不通知）
+      syncActive(now)
+    }
     persist()
     log(`配置已应用：链 ${rt.chain.map(entryKey).join(' → ')}`)
   }
@@ -278,14 +318,15 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
 
   // 活动目标变化 → 持久化全局默认 + 通知。cause 提供切换原因文案。
   // 空链视为「插件未启用」：静默跳过，不报全链耗尽。
+  const EMPTY_KEY = '\u2205'
   let lastAppliedKey: string | null = null
   const syncActive = (now: number, cause?: string): void => {
     if (rt.chain.length === 0) {
-      lastAppliedKey = '\u2205'
+      lastAppliedKey = EMPTY_KEY
       return
     }
     const idx = activeIndex(rt.chain, states, now)
-    const key = idx === null ? '\u2205' : entryKey(rt.chain[idx])
+    const key = idx === null ? EMPTY_KEY : entryKey(rt.chain[idx])
     if (key === lastAppliedKey) return
     const from = lastAppliedKey
     lastAppliedKey = key
@@ -299,7 +340,9 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     persistDefault(idx)
     persist()
     if (from !== null) {
-      notify(`[模型切换] ${from} → ${key}${cause === undefined ? '' : `（${cause}）`}`)
+      notify(from === EMPTY_KEY
+        ? `[模型切换] 全链耗尽恢复：${key} 重新可用`
+        : `[模型切换] ${from} → ${key}${cause === undefined ? '' : `（${cause}）`}`)
     } else if (cause !== undefined) {
       log(`活动目标：${key}（${cause}）`)
     }
@@ -316,7 +359,7 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
   // 启动即对齐：若全局默认指向已耗尽的链项（跨重启降级），静默重设为活动目标
   const bootNow = Date.now()
   const bootActive = activeIndex(rt.chain, states, bootNow)
-  lastAppliedKey = bootActive === null ? '\u2205' : entryKey(rt.chain[bootActive])
+  lastAppliedKey = bootActive === null ? EMPTY_KEY : entryKey(rt.chain[bootActive])
   const defaults = agentDefaultModel()
   if (defaults !== undefined && bootActive !== null) {
     try {
@@ -351,6 +394,8 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     if (finalEntry !== undefined && !isExhausted(finalEntry.entry, stateOf(finalEntry.entry), now)) {
       if (countRequest(finalEntry.entry, stateOf(finalEntry.entry), now)) {
         syncActive(now, '窗口额度达阈值，主动降级')
+      } else {
+        persist() // 窗口记账去抖落盘，重启不丢用量（阈值触发时 syncActive 已持久化）
       }
     }
     // 熔断到期/窗口翻转可能已让活动目标回升，统一检测一次
@@ -409,11 +454,16 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
       const now = Date.now()
       const entries = rt.chain.map((entry) => {
         const state = stateOf(entry)
-        // describe 前先 roll 一次，保证展示与判定一致
+        // 展示前先 roll 一次，保证展示与判定一致
         isExhausted(entry, state, now)
+        const { status, recoverInMs } = entryStatus(entry, state, now)
         return {
           key: entryKey(entry),
-          state,
+          status,
+          ...(recoverInMs !== undefined ? { recoverInMs } : {}),
+          ...(entry.maxRequests !== undefined
+            ? { windowUsed: state.windowCount, windowMax: entry.maxRequests }
+            : {}),
           description: describeEntry(entry, state, now),
         }
       })
@@ -425,19 +475,25 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
       }
     },
     providers: () => {
-      // 只枚举 provider 名（listProviders 纯注册表读取）。不调 listModels：
-      // 对无适配器的 provider（如未配 Key 的内置项）调用会抛错，cordis 会把
-      // 该异常升级为 fatal load failure 直接杀死进程（实测）。
-      const llm = service('llm') as
-        | { listProviders?: () => Array<{ name?: string; id?: string }> }
-        | undefined
+      // 枚举 provider 及其模型供设置页自动补全。listModels 对无适配器的 provider
+      // （如未配 Key 的内置项）会抛错，listModelsSafe 逐 provider 捕获——异常只要
+      // 不逃逸出 HTTP 处理器就不会被 cordis 升级为 fatal（此前整表只读 listProviders 的原因）。
+      const llm = service('llm') as LlmRegistryLike | undefined
+      const out: ProviderInfo[] = []
       try {
-        const raw = llm?.listProviders?.() ?? []
-        const providers = raw.map((item) => String(item.name ?? item.id ?? '')).filter((item) => item !== '')
-        return { providers, models: {} }
+        for (const item of llm?.listProviders?.() ?? []) {
+          const name = String(item?.name ?? item?.id ?? '').trim()
+          if (name === '') continue
+          out.push({
+            name,
+            ...(typeof item?.displayName === 'string' && item.displayName !== '' ? { displayName: item.displayName } : {}),
+            models: listModelsSafe(llm, name),
+          })
+        }
       } catch {
-        return { providers: [], models: {} }
+        // 注册表不可读：返回空列表，设置页退回手动填写
       }
+      return { providers: out }
     },
     replaceConfig: async (next) => {
       if (writeSettings !== undefined) {

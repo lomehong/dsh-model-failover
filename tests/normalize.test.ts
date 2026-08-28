@@ -36,6 +36,25 @@ describe('normalizeConfigInput（UI 提交规范化）', () => {
     })).toThrow(/重复/)
   })
 
+  it('非法 quotaPattern 保存时拒绝（而非静默永不匹配）', () => {
+    expect(() => normalizeConfigInput({
+      chain: [{ provider: 'p', model: 'm', quotaPattern: '[' }],
+    })).toThrow(/正则非法/)
+  })
+
+  it('超长 quotaPattern 拒绝', () => {
+    expect(() => normalizeConfigInput({
+      chain: [{ provider: 'p', model: 'm', quotaPattern: 'a'.repeat(201) }],
+    })).toThrow(/过长/)
+  })
+
+  it('合法 quotaPattern 原样保留', () => {
+    const cfg = normalizeConfigInput({
+      chain: [{ provider: 'p', model: 'm', quotaPattern: ' coding[_ ]?plan.*limit ' }],
+    })
+    expect(cfg.chain[0].quotaPattern).toBe('coding[_ ]?plan.*limit')
+  })
+
   it('非对象报错；非数组链归一为空链', () => {
     expect(() => normalizeConfigInput(null)).toThrow()
     expect(() => normalizeConfigInput('x')).toThrow()

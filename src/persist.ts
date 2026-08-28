@@ -32,6 +32,7 @@ export async function loadStates(
         banCount: typeof saved.banCount === 'number' ? saved.banCount : 0,
         ...(typeof saved.bannedAt === 'number' ? { bannedAt: saved.bannedAt } : {}),
         ...(typeof saved.unbanAt === 'number' ? { unbanAt: saved.unbanAt } : {}),
+        ...(typeof saved.lastUnbanAt === 'number' ? { lastUnbanAt: saved.lastUnbanAt } : {}),
         ...(typeof saved.windowAnchor === 'number' ? { windowAnchor: saved.windowAnchor } : {}),
         windowCount: typeof saved.windowCount === 'number' ? saved.windowCount : 0,
         ...(typeof saved.proactiveUntil === 'number' ? { proactiveUntil: saved.proactiveUntil } : {}),

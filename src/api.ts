@@ -3,21 +3,67 @@
  *
  * - GET  /model-failover/api/config    当前生效配置
  * - PUT  /model-failover/api/config    整节保存（经 settings 服务，热生效）
- * - GET  /model-failover/api/status    链条实时状态（活动目标/熔断/窗口用量）
- * - GET  /model-failover/api/providers 可选的 provider/model 枚举（datalist 候选）
+ * - GET  /model-failover/api/status    链条实时状态（活动目标/熔断/窗口用量，结构化）
+ * - GET  /model-failover/api/providers provider 及其模型枚举（设置页自动补全候选）
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { normalizeConfigInput, type FailoverConfig } from './index.ts'
-import type { EntryState } from './state.ts'
+import type { EntryStatus } from './state.ts'
+
+/** provider 及其模型枚举（UI 自动补全候选）。 */
+export interface ProviderInfo {
+  name: string
+  displayName?: string
+  models: string[]
+}
+
+/** dsh llm 注册表的最小结构视图（宿主版本间形态可能漂移，只依赖可选方法 + 宽松解析）。 */
+export interface LlmRegistryLike {
+  listProviders?: () => Array<{ name?: string; id?: string; displayName?: string }>
+  listModels?: (provider: string) => unknown
+}
+
+/** 安全枚举单个 provider 的模型：抛错（无适配器/未配 Key）一律返回空列表。
+ *  关键约束：异常绝不能逃逸出 HTTP 处理器——cordis 会把它升级为 fatal 杀进程（实测），
+ *  因此逐 provider 捕获后即可安全调用 listModels。 */
+export function listModelsSafe(llm: LlmRegistryLike | undefined, provider: string): string[] {
+  try {
+    const raw = llm?.listModels?.(provider)
+    if (!Array.isArray(raw)) return []
+    const out: string[] = []
+    for (const item of raw) {
+      const id = typeof item === 'string'
+        ? item
+        : item !== null && typeof item === 'object'
+          ? (item as { id?: unknown }).id ?? (item as { model?: unknown }).model ?? (item as { name?: unknown }).name
+          : undefined
+      const s = typeof id === 'string' ? id.trim() : ''
+      if (s !== '') out.push(s)
+    }
+    return [...new Set(out)]
+  } catch {
+    return []
+  }
+}
 
 export interface StatusProvider {
   config: () => FailoverConfig
   states: () => {
     active: string | null
     lastAppliedKey: string | null
-    entries: Array<{ key: string; state: EntryState; description: string }>
+    entries: Array<{
+      key: string
+      status: EntryStatus
+      /** banned/proactive：距恢复试探/窗口翻转的毫秒数。 */
+      recoverInMs?: number
+      /** 配置了窗口记账的条目：当前窗口用量。 */
+      windowUsed?: number
+      windowMax?: number
+      /** 后端摘要（IM 通知语言），UI 仅作 tooltip。 */
+      description: string
+    }>
   }
-  providers: () => { providers: string[]; models: Record<string, string[]> }
+  providers: () => { providers: ProviderInfo[] }
   replaceConfig: (next: FailoverConfig) => Promise<void>
 }
 
@@ -42,10 +88,22 @@ interface ScopedCtx {
   effect: (fn: () => () => void) => void
 }
 
+/** 配置是小型 JSON，超限直接拒绝（防异常请求撑爆内存）。 */
+const MAX_BODY_BYTES = 1024 * 1024
+
 function readBody(req: ReqLike): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
-    req.on('data', (chunk) => { if (chunk !== undefined) chunks.push(chunk) })
+    let size = 0
+    req.on('data', (chunk) => {
+      if (chunk === undefined) return
+      size += chunk.length
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error('请求体超过 1MB 上限'))
+        return
+      }
+      chunks.push(chunk)
+    })
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
     req.on('error', reject)
   })

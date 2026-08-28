@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import {
   type ChainEntry,
+  type EntryState,
   type FailureLike,
+  PROBE_GRACE_MS,
   activeIndex,
   ban,
   countRequest,
   describeEntry,
+  entryStatus,
   isExhausted,
   isQuotaFailure,
   rollWindow,
@@ -38,18 +41,22 @@ describe('isQuotaFailure', () => {
     const bad = entry({ quotaPattern: '[' })
     expect(isQuotaFailure({ code: 'X', message: 'anything' }, bad)).toBe(false)
   })
+  it('超长正则直接跳过（防灾难性回溯）', () => {
+    const long = entry({ quotaPattern: `${'x'.repeat(200)}|quota` })
+    expect(isQuotaFailure({ code: 'X', message: 'quota exceeded' }, long)).toBe(false)
+  })
 })
 
-describe('被动熔断与恢复', () => {
-  it('熔断后 isExhausted，到期自动恢复且清零计数', () => {
+describe('被动熔断与恢复（耗尽回合）', () => {
+  it('熔断后 isExhausted，到期自动恢复并记录观察时刻', () => {
     const e = entry({ resetEveryMs: 5 * HOUR })
     const st = { banCount: 0, windowCount: 0 }
     const unbanAt = ban(e, st, { code: 'QUOTA' }, T0)
     expect(unbanAt).toBe(T0 + 5 * HOUR)
     expect(isExhausted(e, st, T0 + HOUR)).toBe(true)
     expect(isExhausted(e, st, T0 + 5 * HOUR)).toBe(false)
-    expect(st.banCount).toBe(0) // 恢复即清零
     expect(st.bannedAt).toBeUndefined()
+    expect(st.lastUnbanAt).toBe(T0 + 5 * HOUR) // 恢复被观察，供回合判定
   })
   it('Retry-After 优先于 resetEvery', () => {
     const e = entry({ resetEveryMs: 5 * HOUR })
@@ -57,15 +64,39 @@ describe('被动熔断与恢复', () => {
     const unbanAt = ban(e, st, { code: 'QUOTA', providerRetryAfterMs: 60_000 }, T0)
     expect(unbanAt).toBe(T0 + 60_000)
   })
-  it('连续熔断叠加退避', () => {
+  it('恢复试探失败（宽限期内）→ 同一耗尽回合，退避叠加', () => {
     const e = entry({ resetEveryMs: 5 * HOUR, rebanBackoffMs: 30 * 60_000 })
     const st = { banCount: 0, windowCount: 0 }
     ban(e, st, undefined, T0)
-    expect(st.unbanAt).toBe(T0 + 5 * HOUR)
-    ban(e, st, undefined, T0 + 6 * HOUR) // 第二次（恢复后又超限）
-    expect(st.unbanAt).toBe(T0 + 6 * HOUR + 5 * HOUR + 30 * 60_000)
-    ban(e, st, undefined, T0 + 20 * HOUR)
-    expect(st.unbanAt).toBe(T0 + 20 * HOUR + 5 * HOUR + 60 * 60_000)
+    isExhausted(e, st, T0 + 5 * HOUR) // 到期观察：恢复试探放行
+    ban(e, st, undefined, T0 + 5 * HOUR + 5_000) // 试探又超限
+    expect(st.banCount).toBe(2)
+    expect(st.unbanAt).toBe(T0 + 5 * HOUR + 5_000 + 5 * HOUR + 30 * 60_000)
+  })
+  it('恢复正常服务较久后再超限 → 全新回合，从基础周期起算', () => {
+    const e = entry({ resetEveryMs: 5 * HOUR, rebanBackoffMs: 30 * 60_000 })
+    const st = { banCount: 0, windowCount: 0 }
+    ban(e, st, undefined, T0)
+    isExhausted(e, st, T0 + 5 * HOUR)
+    ban(e, st, undefined, T0 + 6 * HOUR) // 距恢复观察 1h > 宽限期
+    expect(st.banCount).toBe(1)
+    expect(st.unbanAt).toBe(T0 + 6 * HOUR + 5 * HOUR)
+  })
+  it('宽限期边界：恰好 PROBE_GRACE_MS 内仍算同一回合', () => {
+    const e = entry({ resetEveryMs: 5 * HOUR, rebanBackoffMs: 30 * 60_000 })
+    const st = { banCount: 0, windowCount: 0 }
+    ban(e, st, undefined, T0)
+    isExhausted(e, st, T0 + 5 * HOUR)
+    ban(e, st, undefined, T0 + 5 * HOUR + PROBE_GRACE_MS)
+    expect(st.banCount).toBe(2)
+  })
+  it('未到期重复熔断（全链耗尽放行路径）继续叠加退避', () => {
+    const e = entry({ resetEveryMs: 5 * HOUR, rebanBackoffMs: 30 * 60_000 })
+    const st = { banCount: 0, windowCount: 0 }
+    ban(e, st, undefined, T0)
+    ban(e, st, undefined, T0 + 60_000) // 仍在熔断中
+    expect(st.banCount).toBe(2)
+    expect(st.unbanAt).toBe(T0 + 60_000 + 5 * HOUR + 30 * 60_000)
   })
 })
 
@@ -131,6 +162,20 @@ describe('主动记账', () => {
     const st = { banCount: 0, windowCount: 0 }
     expect(countRequest(plain, st, T0)).toBe(false)
     expect(st.windowCount).toBe(0)
+  })
+})
+
+describe('entryStatus（结构化状态，供状态 API/UI）', () => {
+  it('熔断中 → banned + 剩余毫秒', () => {
+    const st: EntryState = { banCount: 1, windowCount: 0, bannedAt: T0, unbanAt: T0 + 90 * 60_000 }
+    expect(entryStatus(entry(), st, T0 + 30 * 60_000)).toEqual({ status: 'banned', recoverInMs: 60 * 60_000 })
+  })
+  it('主动耗尽 → proactive + 距窗口翻转毫秒', () => {
+    const st: EntryState = { banCount: 0, windowCount: 90, windowAnchor: T0, proactiveUntil: T0 + 5 * HOUR }
+    expect(entryStatus(entry(), st, T0 + HOUR)).toEqual({ status: 'proactive', recoverInMs: 4 * HOUR })
+  })
+  it('正常 → healthy（无剩余时长）', () => {
+    expect(entryStatus(entry(), { banCount: 0, windowCount: 3 }, T0)).toEqual({ status: 'healthy' })
   })
 })
 
