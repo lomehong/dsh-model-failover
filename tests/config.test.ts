@@ -76,19 +76,21 @@ describe('dedupeChain（YAML 手改路径的重复条目防护）', () => {
 })
 
 describe('listModelsSafe（模型枚举容错，供设置页自动补全）', () => {
-  it('字符串与对象形态统一为模型 id 列表并去重', () => {
+  it('异步解析 LlmModelInfo 形态并去重', async () => {
     const llm: LlmRegistryLike = {
-      listModels: () => ['a', { id: 'b' }, { model: 'c' }, { name: 'd' }, 'a', { id: 42 }, { id: '  ' }],
+      listModels: async () => ['a', { id: 'b' }, { name: 'd' }, 'a', { id: 42 }, { id: '  ' }],
     }
-    expect(listModelsSafe(llm, 'p')).toEqual(['a', 'b', 'c', 'd'])
+    expect(await listModelsSafe(llm, 'p')).toEqual(['a', 'b', 'd'])
   })
-  it('provider 抛错（无适配器）→ 空列表，异常不逃逸', () => {
-    const llm: LlmRegistryLike = { listModels: () => { throw new Error('no adapter') } }
-    expect(listModelsSafe(llm, 'p')).toEqual([])
+  it('provider 抛错/拒绝（无适配器）→ 空列表，异常不逃逸', async () => {
+    const throwing: LlmRegistryLike = { listModels: () => { throw new Error('no adapter') } }
+    const rejecting: LlmRegistryLike = { listModels: () => Promise.reject(new Error('no adapter')) }
+    expect(await listModelsSafe(throwing, 'p')).toEqual([])
+    expect(await listModelsSafe(rejecting, 'p')).toEqual([])
   })
-  it('非数组返回 / listModels 缺席 / llm 缺席 → 空列表', () => {
-    expect(listModelsSafe({ listModels: () => 'x' }, 'p')).toEqual([])
-    expect(listModelsSafe({}, 'p')).toEqual([])
-    expect(listModelsSafe(undefined, 'p')).toEqual([])
+  it('非数组返回 / listModels 缺席 / llm 缺席 → 空列表', async () => {
+    expect(await listModelsSafe({ listModels: async () => 'x' }, 'p')).toEqual([])
+    expect(await listModelsSafe({}, 'p')).toEqual([])
+    expect(await listModelsSafe(undefined, 'p')).toEqual([])
   })
 })

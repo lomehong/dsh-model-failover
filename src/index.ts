@@ -31,10 +31,19 @@ import {
   entryStatus,
   isExhausted,
   isQuotaFailure,
+  PROBE_GRACE_MS,
   QUOTA_PATTERN_MAX_LENGTH,
 } from './state.ts'
 import { loadStates, saveStates, stateFilePath } from './persist.ts'
-import { listModelsSafe, registerFailoverApi, type LlmRegistryLike, type StatusProvider, type ProviderInfo } from './api.ts'
+import {
+  listModelsSafe,
+  registerFailoverApi,
+  type HistoryReason,
+  type LlmRegistryLike,
+  type StatusProvider,
+  type SwitchEvent,
+  type ProviderInfo,
+} from './api.ts'
 
 /* ─────────────── 类型（结构化声明，避免引入重型 dsh 包） ─────────────── */
 
@@ -256,6 +265,9 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     const idx = activeIndex(rt.chain, states, now)
     const key = idx === null ? EMPTY_KEY : entryKey(rt.chain[idx])
     if (key !== lastAppliedKey) {
+      if (lastAppliedKey !== null) {
+        record(now, lastAppliedKey === EMPTY_KEY ? null : lastAppliedKey, key === EMPTY_KEY ? null : key, 'config-apply')
+      }
       lastAppliedKey = null // 活动目标确实变了：走 syncActive 对齐（from=null，静默不通知）
       syncActive(now)
     }
@@ -316,11 +328,17 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     })
   }
 
-  // 活动目标变化 → 持久化全局默认 + 通知。cause 提供切换原因文案。
+  // 活动目标变化 → 记录切换历史 + 持久化全局默认 + 通知。
   // 空链视为「插件未启用」：静默跳过，不报全链耗尽。
   const EMPTY_KEY = '\u2205'
   let lastAppliedKey: string | null = null
-  const syncActive = (now: number, cause?: string): void => {
+  // 切换历史（内存环形缓冲，重启即清空；供设置页排查「为什么切」）
+  const history: SwitchEvent[] = []
+  const record = (now: number, from: string | null, to: string | null, reason: HistoryReason): void => {
+    history.push({ at: now, from, to, reason })
+    if (history.length > 50) history.shift()
+  }
+  const syncActive = (now: number, reason?: 'quota-failover' | 'threshold'): void => {
     if (rt.chain.length === 0) {
       lastAppliedKey = EMPTY_KEY
       return
@@ -333,6 +351,7 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     if (idx === null) {
       if (from !== null) {
         notify(`[模型降级] 全链耗尽：${rt.chain.map((e) => describeEntry(e, states.get(entryKey(e)) ?? { banCount: 0, windowCount: 0 }, now)).join('；')}。请充值/等待窗口重置，或手动选择链外模型`)
+        record(now, from, null, 'all-exhausted')
         persist()
       }
       return
@@ -340,11 +359,39 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     persistDefault(idx)
     persist()
     if (from !== null) {
-      notify(from === EMPTY_KEY
-        ? `[模型切换] 全链耗尽恢复：${key} 重新可用`
-        : `[模型切换] ${from} → ${key}${cause === undefined ? '' : `（${cause}）`}`)
-    } else if (cause !== undefined) {
-      log(`活动目标：${key}（${cause}）`)
+      if (from === EMPTY_KEY) {
+        record(now, from, key, 'all-recovered')
+        notify(`[模型切换] 全链耗尽恢复：${key} 重新可用`)
+        return
+      }
+      // 通知滞回：刚恢复（宽限期内）的条目又被重新熔断 = 恢复试探失败，
+      // 发精准的「试探失败 + 下次试探时间」而非泛化的「超限降级」
+      const fromState = states.get(from)
+      const probeFailed = fromState?.bannedAt !== undefined
+        && fromState.lastUnbanAt !== undefined
+        && now - fromState.lastUnbanAt <= PROBE_GRACE_MS
+      const toState = states.get(key)
+      // 新活动条目的 lastUnbanAt 刚被本次 activeIndex 观察写入 → 本次切换即熔断到期回升
+      const recovered = toState?.lastUnbanAt !== undefined && now - toState.lastUnbanAt <= PROBE_GRACE_MS
+      if (probeFailed) {
+        const remainMin = fromState?.unbanAt !== undefined ? Math.max(1, Math.ceil((fromState.unbanAt - now) / 60000)) : 0
+        record(now, from, key, 'probe-failed')
+        notify(`[模型降级] ${from} 恢复试探失败（仍超限），切回 ${key}，约 ${remainMin} 分钟后再次试探`)
+        return
+      }
+      record(now, from, key, reason ?? (recovered ? 'ban-expired' : 'config-apply'))
+      // 同一条目反复试探失败（第 ≥2 轮耗尽回合）后，回升切换静默只记历史，抑制振荡通知
+      if (recovered && (toState?.banCount ?? 0) >= 2) {
+        log(`[模型切换] ${from} → ${key}（熔断到期回升，第 ${toState?.banCount ?? 0} 轮试探，静默）`)
+        return
+      }
+      const cause = reason === 'threshold' ? '（窗口额度达阈值，主动降级）'
+        : reason === 'quota-failover' ? '（套餐超限/余额不足，自动降级）'
+        : recovered ? '（熔断到期，恢复试探）'
+        : ''
+      notify(`[模型切换] ${from} → ${key}${cause}`)
+    } else if (reason !== undefined) {
+      log(`活动目标：${key}`)
     }
   }
 
@@ -360,6 +407,9 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
   const bootNow = Date.now()
   const bootActive = activeIndex(rt.chain, states, bootNow)
   lastAppliedKey = bootActive === null ? EMPTY_KEY : entryKey(rt.chain[bootActive])
+  if (rt.chain.length > 0) {
+    record(bootNow, null, bootActive === null ? null : entryKey(rt.chain[bootActive]), 'boot')
+  }
   const defaults = agentDefaultModel()
   if (defaults !== undefined && bootActive !== null) {
     try {
@@ -393,7 +443,7 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     const finalEntry = findByTarget(provider, model)
     if (finalEntry !== undefined && !isExhausted(finalEntry.entry, stateOf(finalEntry.entry), now)) {
       if (countRequest(finalEntry.entry, stateOf(finalEntry.entry), now)) {
-        syncActive(now, '窗口额度达阈值，主动降级')
+        syncActive(now, 'threshold')
       } else {
         persist() // 窗口记账去抖落盘，重启不丢用量（阈值触发时 syncActive 已持久化）
       }
@@ -422,10 +472,10 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
 
     const idx = activeIndex(rt.chain, states, now)
     if (idx === null) {
-      syncActive(now, '超限且全链耗尽')
+      syncActive(now, 'quota-failover')
       return next()
     }
-    syncActive(now, '套餐超限/余额不足，自动降级')
+    syncActive(now, 'quota-failover')
 
     // 单轮降级重试上限（防止链上连环失败时无限循环）
     const agent = payload.agent
@@ -472,23 +522,39 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
         active: idx === null ? null : entryKey(rt.chain[idx]),
         entries,
         lastAppliedKey,
+        history: [...history],
       }
     },
-    providers: () => {
-      // 枚举 provider 及其模型供设置页自动补全。listModels 对无适配器的 provider
-      // （如未配 Key 的内置项）会抛错，listModelsSafe 逐 provider 捕获——异常只要
-      // 不逃逸出 HTTP 处理器就不会被 cordis 升级为 fatal（此前整表只读 listProviders 的原因）。
+    providers: async () => {
+      // 合并两个注册表：「已注册」（listProviders，同步，id=路由键/name=展示名）与
+      // 「配置声明」（listConfigurableProviders，含休眠 provider，带 displayName），
+      // 再逐 provider 异步取模型目录。listModels 对未注册 provider 会抛 LlmError，
+      // listModelsSafe 逐个捕获——异常与拒绝只要不逃逸出 HTTP 处理器就不会被
+      // cordis 升级为 fatal（实测）。
       const llm = service('llm') as LlmRegistryLike | undefined
       const out: ProviderInfo[] = []
       try {
+        const merged = new Map<string, { name: string; displayName?: string }>()
         for (const item of llm?.listProviders?.() ?? []) {
-          const name = String(item?.name ?? item?.id ?? '').trim()
-          if (name === '') continue
-          out.push({
-            name,
-            ...(typeof item?.displayName === 'string' && item.displayName !== '' ? { displayName: item.displayName } : {}),
-            models: listModelsSafe(llm, name),
-          })
+          const key = String(item?.id ?? '').trim()
+          if (key === '') continue
+          const display = typeof item?.name === 'string' && item.name !== '' && item.name !== key ? item.name : undefined
+          const info: { name: string; displayName?: string } = { name: key }
+          if (display !== undefined) info.displayName = display
+          merged.set(key, info)
+        }
+        for (const item of llm?.listConfigurableProviders?.() ?? []) {
+          const key = String(item?.provider ?? '').trim()
+          if (key === '') continue
+          const display = typeof item?.displayName === 'string' && item.displayName !== '' ? item.displayName : undefined
+          const existing = merged.get(key)
+          const info: { name: string; displayName?: string } = { name: key }
+          if (display !== undefined) info.displayName = display
+          else if (existing?.displayName !== undefined) info.displayName = existing.displayName
+          merged.set(key, info)
+        }
+        for (const info of merged.values()) {
+          out.push({ ...info, models: await listModelsSafe(llm, info.name) })
         }
       } catch {
         // 注册表不可读：返回空列表，设置页退回手动填写

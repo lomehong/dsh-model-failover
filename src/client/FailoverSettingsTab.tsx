@@ -41,6 +41,7 @@ interface StatusEntryDto {
 interface StatusDto {
   active: string | null
   entries: StatusEntryDto[]
+  history?: Array<{ at: number; from: string | null; to: string | null; reason: string }>
 }
 
 interface ProviderInfoDto {
@@ -138,6 +139,18 @@ function StatusChip({ st, t }: { st: StatusEntryDto; t: (key: FailoverKey) => st
   if (st.windowUsed !== undefined && st.windowMax !== undefined) parts.push(`${st.windowUsed}/${st.windowMax}`)
   if (remainMin !== undefined) parts.push(`${remainMin}min`)
   return <span style={statusChipStyle(st.status !== 'healthy')} title={st.description}>{parts.join(' · ')}</span>
+}
+
+/** 切换原因 → 本地化文案。 */
+const reasonKey: Record<string, FailoverKey> = {
+  'quota-failover': 'histQuota',
+  threshold: 'histThreshold',
+  'ban-expired': 'histExpired',
+  'probe-failed': 'histProbe',
+  'all-exhausted': 'histExhausted',
+  'all-recovered': 'histRecovered',
+  'config-apply': 'histConfig',
+  boot: 'histBoot',
 }
 
 export function FailoverSettingsTab({ t }: FailoverSettingsTabInjected): React.ReactElement {
@@ -281,10 +294,32 @@ export function FailoverSettingsTab({ t }: FailoverSettingsTabInjected): React.R
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16, color: c.text, fontSize: 13 }}>
       {/* 实时状态栏 */}
-      <div style={{ border: `1px solid ${c.border}`, borderRadius: 10, padding: '10px 14px', background: c.bgLayer, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-        <span style={{ color: c.textSecondary }}>{t('activeNow')}:</span>
-        <span style={{ fontWeight: 600, color: activeWarn ? c.warn : c.ok }}>● {activeText}</span>
-        <span style={{ marginLeft: 'auto', color: c.textSecondary, fontSize: 12 }}>{t('autoRefresh')}</span>
+      <div style={{ border: `1px solid ${c.border}`, borderRadius: 10, padding: '10px 14px', background: c.bgLayer, display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span style={{ color: c.textSecondary }}>{t('activeNow')}:</span>
+          <span style={{ fontWeight: 600, color: activeWarn ? c.warn : c.ok }}>● {activeText}</span>
+          <span style={{ marginLeft: 'auto', color: c.textSecondary, fontSize: 12 }}>{t('autoRefresh')}</span>
+        </div>
+        {status?.history !== undefined && status.history.length > 0 && (
+          <div>
+            <div style={{ color: c.textSecondary, fontSize: 12, marginBottom: 4 }}>{t('historyTitle')}</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 132, overflowY: 'auto' }}>
+              {[...status.history].reverse().slice(0, 20).map((event, i) => {
+                const reason = reasonKey[event.reason] !== undefined ? t(reasonKey[event.reason]) : event.reason
+                const flip = event.reason === 'probe-failed' || event.reason === 'all-exhausted' || event.reason === 'threshold'
+                return (
+                  <div key={`${event.at}-${i}`} style={{ display: 'flex', gap: 8, fontSize: 12, alignItems: 'baseline' }}>
+                    <span style={{ color: c.textSecondary, whiteSpace: 'nowrap' }}>{new Date(event.at).toLocaleTimeString()}</span>
+                    <span style={{ color: flip ? c.warn : c.text }}>
+                      {event.from ?? '—'} → {event.to ?? '—'}
+                    </span>
+                    <span style={{ color: c.textSecondary }}>· {reason}</span>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 链编辑器 */}

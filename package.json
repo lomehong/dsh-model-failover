@@ -1,6 +1,6 @@
 {
   "name": "@dsh-extra/dsh-model-failover",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "模型自动降级插件：套餐超限/余额不足时按成本优先级链自动切换模型，窗口重置后自动切回",
   "type": "module",
   "main": "lib/index.js",
@@ -35,7 +35,7 @@
     "build:client": "node scripts/build-client.mjs",
     "dev": "tsc -b tsconfig.json --watch",
     "test": "vitest run",
-    "typecheck": "tsc -b tsconfig.json --noEmit"
+    "typecheck": "tsc -b tsconfig.json --noEmit && tsc -p tsconfig.client.json"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.0.0",

@@ -37,6 +37,15 @@ export type FailoverKey =
   | 'discard'
   | 'loading'
   | 'statusError'
+  | 'historyTitle'
+  | 'histQuota'
+  | 'histThreshold'
+  | 'histExpired'
+  | 'histProbe'
+  | 'histExhausted'
+  | 'histRecovered'
+  | 'histConfig'
+  | 'histBoot'
   | 'banned'
   | 'quotaReached'
   | 'healthy'
@@ -79,6 +88,15 @@ export const zh: Record<FailoverKey, string> = {
   discard: '放弃更改',
   loading: '加载中…',
   statusError: '状态获取失败',
+  historyTitle: '最近切换',
+  histQuota: '套餐超限降级',
+  histThreshold: '窗口阈值主动降级',
+  histExpired: '熔断到期回升',
+  histProbe: '恢复试探失败',
+  histExhausted: '全链耗尽',
+  histRecovered: '全链耗尽恢复',
+  histConfig: '配置变更',
+  histBoot: '启动对齐',
   banned: '已熔断',
   quotaReached: '已达阈值',
   healthy: '正常',
@@ -122,6 +140,15 @@ export const en: Record<FailoverKey, string> = {
   discard: 'Discard changes',
   loading: 'Loading…',
   statusError: 'Failed to load status',
+  historyTitle: 'Recent switches',
+  histQuota: 'Quota failover',
+  histThreshold: 'Proactive (threshold)',
+  histExpired: 'Ban expired',
+  histProbe: 'Recovery probe failed',
+  histExhausted: 'All exhausted',
+  histRecovered: 'Recovered from exhaustion',
+  histConfig: 'Config change',
+  histBoot: 'Boot alignment',
   banned: 'Banned',
   quotaReached: 'Threshold hit',
   healthy: 'Healthy',

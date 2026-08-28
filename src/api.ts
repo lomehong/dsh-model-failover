@@ -17,25 +17,29 @@ export interface ProviderInfo {
   models: string[]
 }
 
-/** dsh llm 注册表的最小结构视图（宿主版本间形态可能漂移，只依赖可选方法 + 宽松解析）。 */
+/** dsh llm 服务的最小结构视图（对齐 dsh-llm 真实契约；字段可选以容忍宿主版本漂移）。
+ *  - listProviders(): 同步，仅含已注册（adapter 激活）的 provider，{id: 路由键, name: 展示名}
+ *  - listConfigurableProviders(): 同步，含休眠的配置声明 provider，带 displayName
+ *  - listModels(provider): 异步返回 LlmModelInfo[]（{provider,id,name,...}），未注册 provider 抛 LlmError */
 export interface LlmRegistryLike {
-  listProviders?: () => Array<{ name?: string; id?: string; displayName?: string }>
-  listModels?: (provider: string) => unknown
+  listProviders?: () => Array<{ id?: string; name?: string }>
+  listConfigurableProviders?: () => Array<{ provider?: string; displayName?: string }>
+  listModels?: (provider: string) => Promise<unknown>
 }
 
-/** 安全枚举单个 provider 的模型：抛错（无适配器/未配 Key）一律返回空列表。
- *  关键约束：异常绝不能逃逸出 HTTP 处理器——cordis 会把它升级为 fatal 杀进程（实测），
- *  因此逐 provider 捕获后即可安全调用 listModels。 */
-export function listModelsSafe(llm: LlmRegistryLike | undefined, provider: string): string[] {
+/** 异步枚举单个 provider 的模型目录，字符串/对象形态统一取 id 并去重。
+ *  未注册/休眠 provider 的抛错与拒绝一律吞掉返回空列表。关键约束：异常与 Promise
+ *  拒绝都绝不能逃逸出 HTTP 处理器——cordis 会把它升级为 fatal 杀进程（实测）。 */
+export async function listModelsSafe(llm: LlmRegistryLike | undefined, provider: string): Promise<string[]> {
   try {
-    const raw = llm?.listModels?.(provider)
+    const raw = await llm?.listModels?.(provider)
     if (!Array.isArray(raw)) return []
     const out: string[] = []
     for (const item of raw) {
       const id = typeof item === 'string'
         ? item
         : item !== null && typeof item === 'object'
-          ? (item as { id?: unknown }).id ?? (item as { model?: unknown }).model ?? (item as { name?: unknown }).name
+          ? (item as { id?: unknown }).id ?? (item as { name?: unknown }).name
           : undefined
       const s = typeof id === 'string' ? id.trim() : ''
       if (s !== '') out.push(s)
@@ -44,6 +48,25 @@ export function listModelsSafe(llm: LlmRegistryLike | undefined, provider: strin
   } catch {
     return []
   }
+}
+
+/** 切换原因（结构化，UI 侧本地化展示）。 */
+export type HistoryReason =
+  | 'boot'           // 启动对齐
+  | 'quota-failover' // 超限被动降级
+  | 'threshold'      // 窗口阈值主动降级
+  | 'ban-expired'    // 熔断到期回升（恢复试探）
+  | 'probe-failed'   // 恢复试探失败，切回
+  | 'all-exhausted'  // 全链耗尽
+  | 'all-recovered'  // 全链耗尽后恢复
+  | 'config-apply'   // 配置变更引起的目标变化
+
+/** 一次活动目标变化（环形缓冲，内存态）。 */
+export interface SwitchEvent {
+  at: number
+  from: string | null
+  to: string | null
+  reason: HistoryReason
 }
 
 export interface StatusProvider {
@@ -62,8 +85,9 @@ export interface StatusProvider {
       /** 后端摘要（IM 通知语言），UI 仅作 tooltip。 */
       description: string
     }>
+    history: SwitchEvent[]
   }
-  providers: () => { providers: ProviderInfo[] }
+  providers: () => Promise<{ providers: ProviderInfo[] }>
   replaceConfig: (next: FailoverConfig) => Promise<void>
 }
 
@@ -166,9 +190,9 @@ export function registerFailoverApi(ctx: Context, provider: StatusProvider, log:
       }
     } }))
 
-    disposers.push(web.webServer.register({ kind: 'exact', path: '/model-failover/api/providers', handler: (_req, res) => {
+    disposers.push(web.webServer.register({ kind: 'exact', path: '/model-failover/api/providers', handler: async (_req, res) => {
       try {
-        sendJson(res, 200, { ok: true, ...provider.providers() })
+        sendJson(res, 200, { ok: true, ...(await provider.providers()) })
       } catch (error) {
         sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
       }
