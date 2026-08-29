@@ -31,7 +31,7 @@ interface FailoverConfigDto {
 
 interface StatusEntryDto {
   key: string
-  status: 'healthy' | 'banned' | 'proactive'
+  status: 'healthy' | 'banned' | 'proactive' | 'unreachable'
   recoverInMs?: number
   windowUsed?: number
   windowMax?: number
@@ -133,12 +133,15 @@ function strategySummary(item: ChainItem, t: (key: FailoverKey) => string): stri
 
 function StatusChip({ st, t }: { st: StatusEntryDto; t: (key: FailoverKey) => string }): React.ReactElement {
   const remainMin = st.recoverInMs !== undefined ? Math.max(1, Math.ceil(st.recoverInMs / 60000)) : undefined
+  const remainSec = st.recoverInMs !== undefined ? Math.max(1, Math.ceil(st.recoverInMs / 1000)) : undefined
   const head = st.status === 'banned' ? t('banned')
     : st.status === 'proactive' ? t('quotaReached')
+    : st.status === 'unreachable' ? t('unreachable')
     : t('healthy')
   const parts = [head]
   if (st.windowUsed !== undefined && st.windowMax !== undefined) parts.push(`${st.windowUsed}/${st.windowMax}`)
-  if (remainMin !== undefined) parts.push(`${remainMin}min`)
+  if (st.status === 'unreachable' && remainSec !== undefined) parts.push(`${remainSec}s`)
+  else if (remainMin !== undefined) parts.push(`${remainMin}min`)
   return <span style={statusChipStyle(st.status !== 'healthy')} title={st.description}>{parts.join(' · ')}</span>
 }
 
@@ -146,6 +149,7 @@ function StatusChip({ st, t }: { st: StatusEntryDto; t: (key: FailoverKey) => st
 const reasonKey: Record<string, FailoverKey> = {
   'quota-failover': 'histQuota',
   threshold: 'histThreshold',
+  'connection-failover': 'histConnection',
   'ban-expired': 'histExpired',
   'probe-failed': 'histProbe',
   'all-exhausted': 'histExhausted',

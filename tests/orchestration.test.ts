@@ -303,6 +303,48 @@ describe('编排层（apply 全流程，mock 宿主）', () => {
     } as any)).resolves.toBeUndefined()
   })
 
+  it('连接失败（TRANSPORT）→ 当轮切换下一可用项 + 短标记（不走配额熔断）', async () => {
+    const dm = defaultModelService({ provider: 'glm', model: 'glm-5.3' })
+    const h = await boot(twoEntryConfig(), { agentDefaultModel: dm.svc })
+
+    // llm-retry 5/5 耗尽后抛出的 Connection error（宿主归一化为 TRANSPORT）
+    const action = await h.emitError('glm', { code: 'TRANSPORT', message: 'Connection error' })
+    expect(action).toEqual({ kind: 'retry' })
+    expect(dm.selections.at(-1)).toEqual({ provider: 'minimax', model: 'mm' })
+
+    const status = await h.status()
+    expect(status.active).toBe('minimax/mm')
+    const glm = status.entries.find((e: any) => e.key === 'glm/glm-5.3')
+    expect(glm.status).toBe('unreachable')
+    expect(glm.recoverInMs).toBeLessThanOrEqual(60_000)
+    expect(status.history.at(-1)).toEqual(expect.objectContaining({ from: 'glm/glm-5.3', to: 'minimax/mm', reason: 'connection-failover' }))
+
+    // TTL 到期自动回升（区别于配额 5 小时熔断）
+    vi.setSystemTime(T0 + 61_000)
+    expect(await h.emitRequest({ provider: 'glm', model: 'glm-5.3' })).toEqual({ provider: 'glm', model: 'glm-5.3' })
+    expect((await h.status()).active).toBe('glm/glm-5.3')
+  })
+
+  it('unavailabilityFailover: false 的条目对连接失败放行（配额熔断仍生效）', async () => {
+    const config: any = {
+      chain: [
+        { ...rawEntry('glm', 'glm-5.3'), unavailabilityFailover: false },
+        rawEntry('minimax', 'mm'),
+      ],
+      notify: true,
+      maxFailoverRetriesPerTurn: 3,
+    }
+    const h = await boot(config)
+    // 连接失败：条目关闭了切换 → 放行原始错误
+    expect(await h.emitError('glm', { code: 'TRANSPORT', message: 'Connection error' })).toBe('original-error')
+    let status = await h.status()
+    expect(status.active).toBe('glm/glm-5.3')
+    // 配额失败不受该开关影响：照常熔断切换
+    expect(await h.emitError('glm', { code: 'QUOTA' })).toEqual({ kind: 'retry' })
+    status = await h.status()
+    expect(status.active).toBe('minimax/mm')
+  })
+
   it('providerRegistered：注册表命中 true / 未注册 false / 注册表未知缺省', async () => {
     // 场景取自真机实测：用户把显示名 DeepSeek 手敲进链，注册表里只有 deepseek-official
     const llm = {

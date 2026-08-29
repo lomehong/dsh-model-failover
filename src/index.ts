@@ -31,8 +31,11 @@ import {
   entryStatus,
   isExhausted,
   isQuotaFailure,
+  isUnavailabilityFailure,
+  markUnreachable,
   PROBE_GRACE_MS,
   QUOTA_PATTERN_MAX_LENGTH,
+  UNREACHABLE_TTL_MS,
 } from './state.ts'
 import { loadStates, saveStates, stateFilePath } from './persist.ts'
 import {
@@ -92,6 +95,7 @@ export interface FailoverConfig {
     threshold: number
     resetEveryHours: number
     rebanBackoffMinutes: number
+    unavailabilityFailover: boolean
     quotaPattern: string
     note: string
   }>
@@ -111,6 +115,7 @@ export const Config = z.object({
     threshold: z.number().default(0.9),
     resetEveryHours: z.number().default(5),
     rebanBackoffMinutes: z.number().default(30),
+    unavailabilityFailover: z.boolean().default(true),
     quotaPattern: z.string().default(''),
     note: z.string().default(''),
   })).default([]),
@@ -143,6 +148,7 @@ export function toChain(raw: FailoverConfig['chain']): ChainEntry[] {
       threshold: item.threshold,
       resetEveryMs: item.resetEveryHours * 3600_000,
       rebanBackoffMs: item.rebanBackoffMinutes * 60_000,
+      ...(item.unavailabilityFailover === false ? { unavailabilityFailover: false as const } : {}),
       ...(item.quotaPattern !== '' ? { quotaPattern: item.quotaPattern } : {}),
       ...(item.note !== '' ? { note: item.note } : {}),
     }
@@ -195,6 +201,7 @@ export function normalizeConfigInput(payload: unknown): FailoverConfig {
       threshold: num(e.threshold, 0.9, 0.05, 1),
       resetEveryHours: num(e.resetEveryHours, 5, 0.001, 24 * 30),
       rebanBackoffMinutes: num(e.rebanBackoffMinutes, 30, 0, 24 * 60),
+      unavailabilityFailover: e.unavailabilityFailover !== false,
       quotaPattern,
       note: String(e.note ?? ''),
     }
@@ -370,7 +377,7 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     history.push({ at: now, from, to, reason })
     if (history.length > 50) history.shift()
   }
-  const syncActive = (now: number, reason?: 'quota-failover' | 'threshold'): void => {
+  const syncActive = (now: number, reason?: 'quota-failover' | 'threshold' | 'connection-failover'): void => {
     if (rt.chain.length === 0) {
       lastAppliedKey = EMPTY_KEY
       return
@@ -382,7 +389,7 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     lastAppliedKey = key
     if (idx === null) {
       if (from !== null) {
-        notify(`[模型降级] 全链耗尽：${rt.chain.map((e) => describeEntry(e, states.get(entryKey(e)) ?? { banCount: 0, windowCount: 0 }, now)).join('；')}。请充值/等待窗口重置，或手动选择链外模型`)
+        notify(`[模型降级] 全链不可用：${rt.chain.map((e) => describeEntry(e, states.get(entryKey(e)) ?? { banCount: 0, windowCount: 0 }, now)).join('；')}。请检查网络与套餐额度，或手动选择链外模型`)
         record(now, from, null, 'all-exhausted')
         persist()
       }
@@ -419,6 +426,7 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
       }
       const cause = reason === 'threshold' ? '（窗口额度达阈值，主动降级）'
         : reason === 'quota-failover' ? '（套餐超限/余额不足，自动降级）'
+        : reason === 'connection-failover' ? '（连接失败，自动切换）'
         : recovered ? '（熔断到期，恢复试探）'
         : ''
       notify(`[模型切换] ${from} → ${key}${cause}`)
@@ -487,27 +495,42 @@ export async function apply(ctx: Context, config: FailoverConfig): Promise<void>
     return { ...rest, provider, model }
   })
 
-  // ── agent/request-error：超限熔断 + 降级重试 ──
+  // ── agent/request-error：两类切换签名 → 熔断/标记 + 降级重试 ──
   const failoverRetries = new WeakMap<object, Map<string, number>>()
   events.on('agent/request-error', async (payload, next) => {
     if (payload.signal?.aborted === true) return next()
     const matches = rt.chain.filter((entry) => entry.provider === payload.provider)
     if (matches.length === 0) return next()
-    if (!matches.some((entry) => isQuotaFailure(payload.failure, entry))) return next()
+
+    // 配额耗尽（QUOTA/402/正则）→ 长熔断；连接类不可用（TRANSPORT/TIMEOUT/SERVER，
+    // 真机实测 "Connection error" 即此族）→ 短标记 + 当轮切换，不走 5 小时熔断窗口
+    const quotaEntries = matches.filter((entry) => isQuotaFailure(payload.failure, entry))
+    const unavailableEntries = quotaEntries.length === 0
+      ? matches.filter((entry) => entry.unavailabilityFailover !== false && isUnavailabilityFailure(payload.failure))
+      : []
+    if (quotaEntries.length === 0 && unavailableEntries.length === 0) return next()
 
     const now = Date.now()
-    for (const entry of matches) {
-      ban(entry, stateOf(entry), payload.failure, now)
-      log(`熔断 ${entryKey(entry)}：${payload.failure.code ?? ''}${payload.failure.status === undefined ? '' : ` (HTTP ${payload.failure.status})`} ${payload.failure.message?.slice(0, 160) ?? ''}`)
+    const reason: 'quota-failover' | 'connection-failover' = quotaEntries.length > 0 ? 'quota-failover' : 'connection-failover'
+    if (quotaEntries.length > 0) {
+      for (const entry of quotaEntries) {
+        ban(entry, stateOf(entry), payload.failure, now)
+        log(`熔断 ${entryKey(entry)}：${payload.failure.code ?? ''}${payload.failure.status === undefined ? '' : ` (HTTP ${payload.failure.status})`} ${payload.failure.message?.slice(0, 160) ?? ''}`)
+      }
+    } else {
+      for (const entry of unavailableEntries) {
+        markUnreachable(stateOf(entry), now)
+        log(`连接失败 ${entryKey(entry)}：${payload.failure.code ?? ''} ${payload.failure.message?.slice(0, 160) ?? ''}（${Math.round(UNREACHABLE_TTL_MS / 1000)}s 后自动试探，当轮切换下一可用项）`)
+      }
     }
     persist()
 
     const idx = activeIndex(rt.chain, states, now)
     if (idx === null) {
-      syncActive(now, 'quota-failover')
+      syncActive(now, reason)
       return next()
     }
-    syncActive(now, 'quota-failover')
+    syncActive(now, reason)
 
     // 单轮降级重试上限（防止链上连环失败时无限循环）
     const agent = payload.agent

@@ -36,6 +36,7 @@ export async function loadStates(
         ...(typeof saved.windowAnchor === 'number' ? { windowAnchor: saved.windowAnchor } : {}),
         windowCount: typeof saved.windowCount === 'number' ? saved.windowCount : 0,
         ...(typeof saved.proactiveUntil === 'number' ? { proactiveUntil: saved.proactiveUntil } : {}),
+        ...(typeof saved.unavailableUntil === 'number' ? { unavailableUntil: saved.unavailableUntil } : {}),
       })
     }
   } catch {

@@ -52,14 +52,15 @@ export async function listModelsSafe(llm: LlmRegistryLike | undefined, provider:
 
 /** 切换原因（结构化，UI 侧本地化展示）。 */
 export type HistoryReason =
-  | 'boot'           // 启动对齐
-  | 'quota-failover' // 超限被动降级
-  | 'threshold'      // 窗口阈值主动降级
-  | 'ban-expired'    // 熔断到期回升（恢复试探）
-  | 'probe-failed'   // 恢复试探失败，切回
-  | 'all-exhausted'  // 全链耗尽
-  | 'all-recovered'  // 全链耗尽后恢复
-  | 'config-apply'   // 配置变更引起的目标变化
+  | 'boot'                // 启动对齐
+  | 'quota-failover'      // 超限被动降级
+  | 'threshold'           // 窗口阈值主动降级
+  | 'connection-failover' // 连接类失败（TRANSPORT/TIMEOUT/SERVER）切换
+  | 'ban-expired'         // 熔断到期回升（恢复试探）
+  | 'probe-failed'        // 恢复试探失败，切回
+  | 'all-exhausted'       // 全链耗尽
+  | 'all-recovered'       // 全链耗尽后恢复
+  | 'config-apply'        // 配置变更引起的目标变化
 
 /** 一次活动目标变化（环形缓冲，内存态）。 */
 export interface SwitchEvent {

@@ -42,6 +42,7 @@ export type FailoverKey =
   | 'historyTitle'
   | 'histQuota'
   | 'histThreshold'
+  | 'histConnection'
   | 'histExpired'
   | 'histProbe'
   | 'histExhausted'
@@ -50,6 +51,7 @@ export type FailoverKey =
   | 'histBoot'
   | 'banned'
   | 'quotaReached'
+  | 'unreachable'
   | 'healthy'
 
 export const zh: Record<FailoverKey, string> = {
@@ -95,6 +97,7 @@ export const zh: Record<FailoverKey, string> = {
   historyTitle: '最近切换',
   histQuota: '套餐超限降级',
   histThreshold: '窗口阈值主动降级',
+  histConnection: '连接失败切换',
   histExpired: '熔断到期回升',
   histProbe: '恢复试探失败',
   histExhausted: '全链耗尽',
@@ -103,6 +106,7 @@ export const zh: Record<FailoverKey, string> = {
   histBoot: '启动对齐',
   banned: '已熔断',
   quotaReached: '已达阈值',
+  unreachable: '连接异常',
   healthy: '正常',
 }
 
@@ -149,6 +153,7 @@ export const en: Record<FailoverKey, string> = {
   historyTitle: 'Recent switches',
   histQuota: 'Quota failover',
   histThreshold: 'Proactive (threshold)',
+  histConnection: 'Connection failover',
   histExpired: 'Ban expired',
   histProbe: 'Recovery probe failed',
   histExhausted: 'All exhausted',
@@ -157,5 +162,6 @@ export const en: Record<FailoverKey, string> = {
   histBoot: 'Boot alignment',
   banned: 'Banned',
   quotaReached: 'Threshold hit',
+  unreachable: 'Unreachable',
   healthy: 'Healthy',
 }

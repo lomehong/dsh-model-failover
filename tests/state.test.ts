@@ -4,6 +4,7 @@ import {
   type EntryState,
   type FailureLike,
   PROBE_GRACE_MS,
+  UNREACHABLE_TTL_MS,
   activeIndex,
   ban,
   countRequest,
@@ -11,6 +12,8 @@ import {
   entryStatus,
   isExhausted,
   isQuotaFailure,
+  isUnavailabilityFailure,
+  markUnreachable,
   rollWindow,
 } from '../src/state.ts'
 
@@ -176,6 +179,39 @@ describe('entryStatus（结构化状态，供状态 API/UI）', () => {
   })
   it('正常 → healthy（无剩余时长）', () => {
     expect(entryStatus(entry(), { banCount: 0, windowCount: 3 }, T0)).toEqual({ status: 'healthy' })
+  })
+})
+
+describe('连接不可用（短 TTL，区别于配额长熔断）', () => {
+  it('不可用签名：TRANSPORT/TIMEOUT/SERVER 命中，QUOTA/RATE_LIMIT 不命中', () => {
+    expect(isUnavailabilityFailure({ code: 'TRANSPORT', message: 'Connection error' })).toBe(true)
+    expect(isUnavailabilityFailure({ code: 'TIMEOUT', message: 'timed out' })).toBe(true)
+    expect(isUnavailabilityFailure({ code: 'SERVER', message: '500' })).toBe(true)
+    expect(isUnavailabilityFailure({ code: 'QUOTA', message: 'quota' })).toBe(false)
+    expect(isUnavailabilityFailure({ code: 'RATE_LIMIT', message: 'rate limited' })).toBe(false)
+    expect(isUnavailabilityFailure({})).toBe(false)
+  })
+  it('宿主未归一化时按窄口径 message 兜底', () => {
+    expect(isUnavailabilityFailure({ code: 'PI_AI_ERROR', message: 'Connection error.' })).toBe(true)
+    expect(isUnavailabilityFailure({ code: 'PI_AI_ERROR', message: 'fetch failed' })).toBe(true)
+    expect(isUnavailabilityFailure({ code: 'PI_AI_ERROR', message: 'your coding_plan quota limit reached' })).toBe(false)
+  })
+  it('标记后 isExhausted，TTL 到期自动清除；不触碰熔断/窗口字段', () => {
+    const e = entry()
+    const st: EntryState = { banCount: 0, windowCount: 3, windowAnchor: T0 }
+    markUnreachable(st, T0)
+    expect(isExhausted(e, st, T0 + 1)).toBe(true)
+    expect(entryStatus(e, st, T0 + 1)).toEqual({ status: 'unreachable', recoverInMs: UNREACHABLE_TTL_MS - 1 })
+    expect(isExhausted(e, st, T0 + UNREACHABLE_TTL_MS + 1)).toBe(false)
+    expect(st.unavailableUntil).toBeUndefined() // 到期即清除
+    expect(st.windowCount).toBe(3) // 窗口记账不受影响
+    expect(st.bannedAt).toBeUndefined() // 不是熔断
+  })
+  it('describeEntry 对不可用条目给出秒级提示', () => {
+    const e = entry({ provider: 'glm', model: 'glm-5.3' })
+    const st: EntryState = { banCount: 0, windowCount: 0 }
+    markUnreachable(st, T0)
+    expect(describeEntry(e, st, T0 + 5_000)).toContain('连接失败')
   })
 })
 

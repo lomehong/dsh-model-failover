@@ -23,6 +23,8 @@ export interface ChainEntry {
   resetEveryMs?: number
   /** 重熔断退避增量（毫秒，默认 30 分钟）。 */
   rebanBackoffMs?: number
+  /** 连接类失败（TRANSPORT/TIMEOUT/SERVER）是否触发切换（默认开启）。 */
+  unavailabilityFailover?: boolean
   /** 额外的超限消息正则（source，对 failure.message 匹配）。 */
   quotaPattern?: string
   /** 条目备注（显示用）。 */
@@ -45,6 +47,8 @@ export interface EntryState {
   windowCount: number
   /** 主动耗尽截止时刻（窗口翻转即失效）。 */
   proactiveUntil?: number
+  /** 连接类失败标记截止时刻（短 TTL，到期即自动试探，区别于配额熔断的长窗口）。 */
+  unavailableUntil?: number
 }
 
 /** 失败快照（dsh agent/request-error 的 failure 子集）。 */
@@ -67,6 +71,27 @@ export const PROBE_GRACE_MS = 60_000
 /** quotaPattern 长度上限：正则匹配的是第三方端点的错误文案（半外部输入），
  *  限制长度以规避灾难性回溯把事件循环挂死。 */
 export const QUOTA_PATTERN_MAX_LENGTH = 200
+
+/** 连接类失败标记时长：短 TTL（连不上 ≠ 套餐耗尽，不该背上 5 小时熔断窗口）。
+ *  到期后下一个真实请求即试探，成功则无感恢复，失败则重新标记。 */
+export const UNREACHABLE_TTL_MS = 60_000
+
+/** 不可用签名：dsh 稳定码（pi-ai 归一化，见 dsh-llm DEFAULT_RETRYABLE_CODES 词表——
+ *  "Connection error" → TRANSPORT，超时 → TIMEOUT，5xx → SERVER）+ 窄口径 message 兜底。
+ *  刻意不含 RATE_LIMIT（同模型瞬时限流归 dsh-llm-retry，维持错误分类学分工）。 */
+export function isUnavailabilityFailure(failure: FailureLike): boolean {
+  const code = failure.code ?? ''
+  if (code === 'TRANSPORT' || code === 'TIMEOUT' || code === 'SERVER') return true
+  if (code === 'QUOTA' || code === 'RATE_LIMIT') return false
+  // 兜底：宿主未归一化的传输层文案（窄口径，避免误伤配额类文案）
+  return /\bconnection\b|\bnetwork\b|\bsocket\b|\bfetch failed\b|\btimed? ?out\b|\bECONN[A-Z]+\b/i.test(failure.message ?? '')
+}
+
+/** 标记条目连接不可用（短 TTL）。返回 unavailableUntil。 */
+export function markUnreachable(state: EntryState, now: number): number {
+  state.unavailableUntil = now + UNREACHABLE_TTL_MS
+  return state.unavailableUntil
+}
 
 export function entryKey(entry: ChainEntry): string {
   return `${entry.provider}/${entry.model}`
@@ -104,7 +129,7 @@ export function rollWindow(entry: ChainEntry, state: EntryState, now: number): b
   return true
 }
 
-/** 该条目当前是否处于耗尽态（熔断中或主动耗尽中）。先做窗口翻转再判定。 */
+/** 该条目当前是否处于耗尽态（熔断中/主动耗尽中/连接不可用中）。先做窗口翻转再判定。 */
 export function isExhausted(entry: ChainEntry, state: EntryState, now: number): boolean {
   rollWindow(entry, state, now)
   if (state.bannedAt !== undefined && state.unbanAt !== undefined && now < state.unbanAt) return true
@@ -116,6 +141,10 @@ export function isExhausted(entry: ChainEntry, state: EntryState, now: number): 
     state.lastUnbanAt = now
   }
   if (state.proactiveUntil !== undefined && now < state.proactiveUntil) return true
+  if (state.unavailableUntil !== undefined) {
+    if (now < state.unavailableUntil) return true
+    delete state.unavailableUntil // 短 TTL 到期：下一个真实请求即试探
+  }
   return false
 }
 
@@ -181,7 +210,7 @@ export function countRequest(entry: ChainEntry, state: EntryState, now: number):
 }
 
 /** 条目瞬时状态（状态 API / UI 徽标用；结构化，避免前端嗅探展示文案）。 */
-export type EntryStatus = 'healthy' | 'banned' | 'proactive'
+export type EntryStatus = 'healthy' | 'banned' | 'proactive' | 'unreachable'
 
 /** 当前瞬时状态与剩余时长。须在 rollWindow/isExhausted 之后调用（本函数不做翻转）。 */
 export function entryStatus(
@@ -194,6 +223,9 @@ export function entryStatus(
   }
   if (state.proactiveUntil !== undefined && now < state.proactiveUntil) {
     return { status: 'proactive', recoverInMs: state.proactiveUntil - now }
+  }
+  if (state.unavailableUntil !== undefined && now < state.unavailableUntil) {
+    return { status: 'unreachable', recoverInMs: state.unavailableUntil - now }
   }
   return { status: 'healthy' }
 }
@@ -209,6 +241,10 @@ export function describeEntry(entry: ChainEntry, state: EntryState, now: number)
   if (status === 'proactive' && recoverInMs !== undefined) {
     const remainMin = Math.ceil(recoverInMs / 60000)
     return `${key} 已达阈值（约 ${remainMin} 分钟后窗口翻转恢复）`
+  }
+  if (status === 'unreachable' && recoverInMs !== undefined) {
+    const remainSec = Math.max(1, Math.ceil(recoverInMs / 1000))
+    return `${key} 连接失败（约 ${remainSec} 秒后自动试探）`
   }
   if (entry.maxRequests !== undefined) {
     return `${key} 正常（窗口已用 ${state.windowCount}/${entry.maxRequests}）`
